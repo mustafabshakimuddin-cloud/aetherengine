@@ -2116,6 +2116,10 @@ extension AetherEngine {
             sessionPlan: sourceVideoProcessingPlan, optionOn: loadedOptions.videoProcessing != nil,
             disabled: sourceVideoProcessingDisabled)
         host.videoProcessingPlan = processingRebuild.plan
+        let sdrToHDRRebuild = SDRToHDRRouteDecision.forRebuild(
+            sessionPlan: sourceSDRToHDRPlan, optionOn: loadedOptions.sdrToHDR != nil,
+            disabled: sourceSDRToHDRDisabled)
+        host.sdrToHDRPlan = sdrToHDRRebuild.plan
         host.elType = elType ?? sourceElType
         host.objectAudioRendering = loadedOptions.objectAudioRendering
         host.rendersDTSXObjectAudio = loadedOptions.rendersDTSXObjectAudio
@@ -2331,6 +2335,8 @@ extension AetherEngine {
         wireUpscaleStatus(from: host)
         if let status = processingRebuild.status { activeVideoProcessing = status }
         wireVideoProcessingStatus(from: host)
+        if let status = sdrToHDRRebuild.status { activeSDRToHDR = status }
+        wireSDRToHDRStatus(from: host)
         // The audio route is settled by `load`: an object-audio one keeps the HDMI link in Atmos.
         followAtmosOutput()
     }

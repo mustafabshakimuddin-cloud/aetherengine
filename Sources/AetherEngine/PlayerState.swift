@@ -615,6 +615,24 @@ public struct LoadOptions: Sendable, Equatable {
     /// `SessionReloadRefusal.videoProcessingRouteNeedsFreshLoad`.
     public var videoProcessing: VideoProcessingOptions? = nil
 
+    /// Reel fork: SDR to HDR. When set, an SDR source on a display that takes HDR plays as HDR: each frame
+    /// is converted on the GPU by an inverse tone mapper (`SDRToHDRCurve`), which keeps everything up to
+    /// SDR white where it was (BT.2408's 203 nit), lifts only the brightest part of the picture toward
+    /// the display's peak, more for small highlights than for large bright areas, and sends the result as
+    /// HDR10 (PQ) or HLG, whichever `SDRToHDROptions.output` asks for or the display takes
+    /// (`.automatic`: HDR10, else HLG). On tvOS the display criteria ask the TV for that format. Needs
+    /// tvOS / iOS / macOS 26 and forces the software path. These keep their usual route: a source that is
+    /// already HDR or Dolby Vision, a display that takes neither HDR10 nor HLG, a panel that stays in SDR
+    /// after the switch, a session that also upscales, a wireless AirPlay route and a demuxed-audio live
+    /// stream. The load logs one `[SDRToHDR]` line saying which.
+    ///
+    /// A frame the stage cannot convert is delivered as decoded; repeated failures or a sustained overrun
+    /// of the frame budget switch it off for the session (`AetherEngine.activeSDRToHDR`). A tuning field:
+    /// `reloadAtCurrentPosition(applying:)` carries a change on a URL source, which re-runs `load()`. On a
+    /// custom `IOReader` source turning it off is honoured in place, and turning it on or changing it is
+    /// refused with `SessionReloadRefusal.sdrToHDRRouteNeedsFreshLoad`.
+    public var sdrToHDR: SDRToHDROptions? = nil
+
     /// Mirror of `AVDisplayManager.isDisplayCriteriaMatchingEnabled`. Default `true`. When `false`, engine routes HDR sources through the media playlist (auto-tonemap path) because AVKit cannot switch the panel.
     public var matchContentEnabled: Bool
 
@@ -1227,6 +1245,7 @@ public struct LoadOptions: Sendable, Equatable {
         upscalesLowResolutionVideo: Bool = false,
         upscaleScaler: UpscaleScaler = .automatic,
         videoProcessing: VideoProcessingOptions? = nil,
+        sdrToHDR: SDRToHDROptions? = nil,
         matchContentEnabled: Bool = true,
         panelIsInHDRMode: Bool = false,
         attemptsHDRMasterOnUnprovenPanel: Bool = true,
@@ -1300,6 +1319,7 @@ public struct LoadOptions: Sendable, Equatable {
         self.upscalesLowResolutionVideo = upscalesLowResolutionVideo
         self.upscaleScaler = upscaleScaler
         self.videoProcessing = videoProcessing
+        self.sdrToHDR = sdrToHDR
         self.matchContentEnabled = matchContentEnabled
         self.panelIsInHDRMode = panelIsInHDRMode
         self.attemptsHDRMasterOnUnprovenPanel = attemptsHDRMasterOnUnprovenPanel

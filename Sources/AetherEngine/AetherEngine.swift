@@ -737,6 +737,15 @@ public final class AetherEngine: ObservableObject {
     /// #957: the routing would have played this session natively, and only the processing took it to software.
     var sourceSoftwareOnlyForVideoProcessing = false
 
+    /// Reel fork: the SDR to HDR plan the load decided, carried to every software host this session builds.
+    var sourceSDRToHDRPlan: SDRToHDRPlan? = nil
+
+    /// Reel fork: set when the session's SDR to HDR stage disabled itself, so no later host builds it again.
+    var sourceSDRToHDRDisabled: SDRToHDRStatus? = nil
+
+    /// Reel fork: the source frame rate the SDR to HDR decision read, which the failure memory is keyed with.
+    var sourceSDRToHDRFrameRate: Double? = nil
+
     /// Whether the loaded source's Dolby Vision has a base layer `LoadOptions.dolbyVisionHandling =
     /// .baseLayerOnly` can present (`VideoRoutingPolicy.dolbyVisionBaseLayerIsPresentable`), decided
     /// on the probe stream for the same reason as `sourceDVBLCompatID`: a correction that turns the
@@ -1302,6 +1311,11 @@ public final class AetherEngine: ObservableObject {
     /// `disabledReason` set if the processing switches itself off. nil when it is not running, and
     /// cleared with the session.
     @Published public internal(set) var activeVideoProcessing: VideoProcessingStatus?
+
+    /// Reel fork: what the SDR to HDR conversion (`LoadOptions.sdrToHDR`) is doing for the current
+    /// session. Published on the first converted frame, again with `disabledReason` set if the stage
+    /// switches itself off, nil when it is not running; cleared with the session.
+    @Published public internal(set) var activeSDRToHDR: SDRToHDRStatus?
 
     /// #288: the native-path counterpart of `softwarePiPSource.layer`. `AVPictureInPictureController`
     /// wants the layer, not the player, so a host presenting its own PiP on the native path (tvOS has
@@ -5675,6 +5689,21 @@ public final class AetherEngine: ObservableObject {
             EngineLog.emit("[AetherEngine] probe failed; falling through to the native video path (HLSVideoEngine will reopen and discover the stream) rather than degrading to audio-only", category: .engine)
         }
 
+        // Reel fork: SDR to HDR is decided before the criteria, so the panel is asked for the HDR format the
+        // converted picture will carry, and confirmed after the upscale route once the panel has settled.
+        var sdrToHDRDecision = options.sdrToHDR == nil
+            ? SDRToHDRRouteDecision.notTaken(.preferenceOff)
+            : sdrToHDRRouteDecision(
+                options: options,
+                videoStream: probeOpened ? probe.stream(at: probe.videoStreamIndex) : nil,
+                dvProfile: detectedDVProfileNum,
+                capabilities: sessionDisplayCaps,
+                wirelessAirPlayRoute: Self.isWirelessAirPlayRoute(),
+                demuxedAudioLive: SessionOptionCorrection.isDemuxedAudioLive(
+                    isLive: options.isLive,
+                    hasCompanionAudioReader: (customReader as? LiveIngestSourceInfo)?.companionAudioReader != nil))
+        let criteriaFormat = sdrToHDRDecision.plan?.videoFormat ?? effectiveFormat
+
         // 2. Display-criteria handshake. Use effective format so a non-DV panel isn't asked to switch to dvh1.
         // #35: remember whether an actual SDR->HDR panel switch happened this load. The cold-DV-master
         // startup-readiness gate only arms on a real switch, when the DV/HDCP decode path is still
@@ -5692,7 +5721,7 @@ public final class AetherEngine: ObservableObject {
         case .applyFresh:
             let codecTag: FourCharCode? = detectedDVProfile ? 0x64766831 : nil
             switch displayCriteria.apply(
-                format: effectiveFormat,
+                format: criteriaFormat,
                 frameRate: snappedRate,
                 codecTag: codecTag,
                 omitColorExtensions: options.omitCriteriaColorExtensions
@@ -6319,6 +6348,22 @@ public final class AetherEngine: ObservableObject {
         sourceVideoProcessingPlan = processingDecision.plan
         sourceSoftwareOnlyForVideoProcessing = sourceVideoProcessingPlan != nil && !useSoftwarePath
         if sourceVideoProcessingPlan != nil { useSoftwarePath = true }
+        // Reel fork: SDR to HDR, confirmed on the settled panel. It never shares a source with the upscale
+        // (both want the frame, and the upscale wants SDR out) or the picture processing (HDR10 only).
+        if sdrToHDRDecision.plan != nil {
+            if sourceUpscalePlan != nil {
+                sdrToHDRDecision = .notTaken(.upscaleRequested)
+            } else {
+                if !panelRoutingSettled { try await settlePanelRouting(ownsProbe: true) }
+                sdrToHDRDecision = sdrToHDRDecision.confirmed(panelTakesHDR: Self.sdrToHDRPanelTakesHDR(
+                    routingPanelHDR: routingPanelHDR, matchContentEnabled: options.matchContentEnabled))
+            }
+        }
+        if let line = sdrToHDRDecision.logLine {
+            EngineLog.emit(line, category: .engine)
+        }
+        sourceSDRToHDRPlan = sdrToHDRDecision.plan
+        if sourceSDRToHDRPlan != nil { useSoftwarePath = true }
         // TEST-ONLY: forces SW path for aetherctl live --sw; unset in shipping builds.
         if Self.forceSoftwarePathForTesting {
             useSoftwarePath = true
@@ -6435,7 +6480,7 @@ public final class AetherEngine: ObservableObject {
                             criteriaUnchanged: criteriaUnchanged,
                             criteriaWrittenBeforeLoad: !options.awaitsInboundCriteriaWrite,
                             formatKnown: probeOpened,
-                            effectiveFormat: effectiveFormat,
+                            effectiveFormat: sourceSDRToHDRPlan?.videoFormat ?? effectiveFormat,
                             noWriterExpected: options.sharedOutputRole == .secondary
                                 || options.awaitsInboundCriteriaWrite
                         ),
@@ -7729,6 +7774,9 @@ public final class AetherEngine: ObservableObject {
         sourceVideoProcessingDisabled = nil
         sourceSoftwareOnlyForVideoProcessing = false
         sourceVideoProcessingFrameRate = nil
+        sourceSDRToHDRPlan = nil
+        sourceSDRToHDRDisabled = nil
+        sourceSDRToHDRFrameRate = nil
         sourceDolbyVisionRPUProfile = nil
         sourceMeasuredFrameRate = nil
         sessionPanelHDRReadout = nil
@@ -9074,6 +9122,7 @@ public final class AetherEngine: ObservableObject {
         softwareDisplaySize = nil
         activeUpscale = nil
         activeVideoProcessing = nil
+        activeSDRToHDR = nil
         decodedVideoFormat = nil
         // #314: same detach on the software path, where the outgoing renderer's decode thread is what
         // can still hand a frame over while the next host comes up.

@@ -227,6 +227,13 @@ final class SoftwarePlaybackHost {
     /// loosely for the same reason as `frameUpscaler`.
     private(set) var frameToneMapper: AnyObject?
 
+    /// Reel fork: set by the load before `load(demuxer:...)`; non-nil converts every decoded SDR frame to HDR.
+    var sdrToHDRPlan: SDRToHDRPlan?
+
+    /// The stage built for the SDR to HDR plan (a `FrameInverseToneMapper`), nil when none was. Typed
+    /// loosely for the same reason as `frameUpscaler`.
+    private(set) var frameInverseToneMapper: AnyObject?
+
     /// AE#957: the queue the upscaler or the tone map runs in, two frames on the GPU at once. Nil when no
     /// GPU stage wraps the frame handler. Settled after every decoder flush or drain (`settleFramePipeline`).
     private(set) var framePipeline: PipelinedFrameStage?
@@ -1235,8 +1242,24 @@ final class SoftwarePlaybackHost {
     ) -> DecodedFrameHandler {
         frameUpscaler = nil
         frameToneMapper = nil
+        frameInverseToneMapper = nil
         framePipeline?.settle()
         framePipeline = nil
+        // Reel fork: SDR to HDR. The load never gives a source this plan beside an upscale or a picture
+        // processing plan; the checks here keep it that way for a host built some other way.
+        if let plan = sdrToHDRPlan, upscalePlan == nil, videoProcessingPlan == nil, !Self.isDualLayer(decoder) {
+            #if !targetEnvironment(simulator)
+            if #available(tvOS 26, iOS 26, macOS 26, visionOS 26, *) {
+                let interval = frameRate.flatMap { $0.isFinite && $0 > 0 ? 1 / $0 : nil } ?? 1.0 / 25
+                let stage = FrameInverseToneMapper(plan: plan, frameInterval: interval)
+                frameInverseToneMapper = stage
+                let pipeline = makeFramePipeline(handler) { buffer, pts, _ in stage.begin(buffer, pts: pts) }
+                framePipeline = pipeline
+                return pipeline.frameHandler
+            }
+            #endif
+            return handler
+        }
         if let plan = videoProcessingPlan, upscalePlan == nil, !Self.isDualLayer(decoder) {
             #if !targetEnvironment(simulator)
             if #available(tvOS 26, iOS 26, macOS 26, visionOS 26, *) {
@@ -1482,7 +1505,7 @@ final class SoftwarePlaybackHost {
         if let codecpar = vStream.pointee.codecpar {
             let trc = codecpar.pointee.color_trc
             let sourceIsHDR = trc == AVCOL_TRC_SMPTE2084 || trc == AVCOL_TRC_ARIB_STD_B67
-            if sourceIsHDR {
+            if sourceIsHDR || sdrToHDRPlan != nil {
                 renderer.setHDROutput(true)
                 EngineLog.emit(
                     "[SWHost] HDR mode ON on display layer (transfer=\(trc.rawValue))",

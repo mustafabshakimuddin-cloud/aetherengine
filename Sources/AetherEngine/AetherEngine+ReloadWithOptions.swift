@@ -160,6 +160,18 @@ extension AetherEngine {
             throw AetherEngineError.sessionNotReloadable(refusal)
         }
 
+        // Reel fork: the same shape for SDR to HDR.
+        if let refusal = SessionOptionCorrection.sdrToHDRRouteRefusal(
+            isCustomSource: isCustomSource, current: loadedOptions, proposed: proposed
+        ) {
+            EngineLog.emit(
+                "[AetherEngine] sdrToHDR correction refused, \(refusal.rawValue): a custom source keeps "
+                + "the route it was loaded with; load() it again with the new option",
+                category: .engine
+            )
+            throw AetherEngineError.sessionNotReloadable(refusal)
+        }
+
         // Stating the no-op matters for the same reason #364's teletext switch states it: a host
         // that corrected an option and saw a plain reload cannot otherwise tell "the correction was
         // already in force" from "the correction did not arrive".
@@ -309,6 +321,8 @@ public enum SessionReloadRefusal: String, Sendable, Equatable, CustomStringConve
     /// option. Turning it off is honoured in place, and URL sources are not affected: their correction
     /// re-runs `load()`.
     case videoProcessingRouteNeedsFreshLoad
+    /// Reel fork: the same rule for `sdrToHDR`.
+    case sdrToHDRRouteNeedsFreshLoad
 
     public var description: String {
         switch self {
@@ -324,6 +338,8 @@ public enum SessionReloadRefusal: String, Sendable, Equatable, CustomStringConve
             return "the low-resolution upscale route of a custom source is decided by load(), not by a rebuild"
         case .videoProcessingRouteNeedsFreshLoad:
             return "the picture processing route of a custom source is decided by load(), not by a rebuild"
+        case .sdrToHDRRouteNeedsFreshLoad:
+            return "the SDR to HDR route of a custom source is decided by load(), not by a rebuild"
         }
     }
 }
@@ -495,6 +511,15 @@ enum SessionOptionCorrection {
         return .videoProcessingRouteNeedsFreshLoad
     }
 
+    /// Reel fork: why a correction of `sdrToHDR` cannot be honoured, or nil when it can. Same rule as
+    /// `videoProcessingRouteRefusal`.
+    static func sdrToHDRRouteRefusal(
+        isCustomSource: Bool, current: LoadOptions, proposed: LoadOptions
+    ) -> SessionReloadRefusal? {
+        guard isCustomSource, let next = proposed.sdrToHDR, next != current.sdrToHDR else { return nil }
+        return .sdrToHDRRouteNeedsFreshLoad
+    }
+
     /// Every field the proposal changed, for the log line. Reflection is right here and wrong
     /// above: a diagnostic that names a new field the day it is added is worth more than one that
     /// cannot be wrong, and being wrong here costs a log line.
@@ -526,7 +551,7 @@ enum SessionOptionCorrection {
     static let knownFields: [String] = [
         "sourceDiagnosticsContext",
         "omitCriteriaColorExtensions", "suppressDisplayCriteria", "displayCriteriaOwner", "httpHeaders", "nativeVideoFrameDiagnostics", "nativeVideoFrameRecovery", "hostRetriesExhaustedLiveReplay",
-        "keepDvh1TagWithoutDV", "forceDolbyVisionOnNonDVDisplay", "dolbyVisionHandling", "preferDualLayerDolbyVision", "dualLayerRoute", "foldsDolbyVisionFEL", "upscalesLowResolutionVideo", "upscaleScaler", "videoProcessing", "matchContentEnabled",
+        "keepDvh1TagWithoutDV", "forceDolbyVisionOnNonDVDisplay", "dolbyVisionHandling", "preferDualLayerDolbyVision", "dualLayerRoute", "foldsDolbyVisionFEL", "upscalesLowResolutionVideo", "upscaleScaler", "videoProcessing", "sdrToHDR", "matchContentEnabled",
         "panelIsInHDRMode", "attemptsHDRMasterOnUnprovenPanel", "panelPresentsDolbyVision",
         "audioBridgeMode", "objectAudioRendering", "rendersDTSXObjectAudio", "stereoPresentation", "isLive", "audioOnly",
         "dvrWindowSeconds",

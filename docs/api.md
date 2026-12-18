@@ -1737,6 +1737,7 @@ If you need it, say so on the tracker instead of working around it.
 | `$softwareDisplaySize` | The rectangle the software path's picture is shown at: the coded size under the decoder's pixel aspect. It follows the stream (not latched), so a mid-stream resolution change reshapes it. nil on every other path. |
 | `$activeUpscale` | `UpscaleStatus?`: what the low-resolution upscale stage (`LoadOptions.upscalesLowResolutionVideo`, #846) does for this session. See [Upscale status](#upscale-status). |
 | `$activeVideoProcessing` | `VideoProcessingStatus?`: what the picture processing (`LoadOptions.videoProcessing`, #957) does for this session. See [Picture processing status](#picture-processing-status). |
+| `$activeSDRToHDR` | `SDRToHDRStatus?` (Reel fork): what the SDR to HDR conversion (`LoadOptions.sdrToHDR`) does for this session: the signal (`.hdr10` / `.hlg`), the strength, where SDR white lands, the highlight and area peaks, and `disabledReason` once it switched itself off. Published on the first converted frame; nil while none runs, and cleared with the session. See [`sdrToHDR`](#sdrtohdr). |
 | `sourceVideoWidth`, `sourceVideoHeight`, `sourceVideoPixelAspectRatio` | The source's CODED size, and the multiplier that turns it into the presented one (`width * ratio`), read once from the probe. See note 1. |
 | `pictureInPictureActive` | Host-set. Keeps the pipeline and the loopback server alive across a background transition, and keeps the software path decoding video for the window. |
 | `needsForegroundVideoRestore` | True after the background policy actually released the video item (see [Background behaviour](#background-behaviour)). Before play, restore with `reloadAtCurrentPosition(applying:)` and choose the transport intent you want. False when video was retained, or after stop/load. |
@@ -2981,6 +2982,42 @@ The load logs one `[VideoProcessing] taken: <size>, tone map <source> nit (<mast
 **Going back to native.** As for the upscaler: a URL VOD session that only the processing put on the software path reloads at the current position on the native path once it switches itself off (logged as `[VideoProcessing] processing disabled on a session it alone put on the software path: ...`). A custom `IOReader` source and a live session stay on the software path, with frames delivered as decoded.
 
 **Correcting it.** A tuning field, correctable through `reloadAtCurrentPosition(applying:)` on a URL source, which re-runs `load()` and decides the route again. On a custom `IOReader` source, turning it off is honoured in place. Turning it on, or changing `targetPeakNits` while it is on, is refused with `SessionReloadRefusal.videoProcessingRouteNeedsFreshLoad`.
+
+#### `sdrToHDR`
+
+Reel fork. `SDRToHDROptions?`, default nil. When set, an SDR title on a display that takes HDR plays as HDR:
+
+```swift
+var options = LoadOptions()
+options.sdrToHDR = SDRToHDROptions(output: .automatic, strength: .standard, displayPeakNits: 1000)
+```
+
+- `output`: `.automatic` sends HDR10 when the display takes it, else HLG; `.hdr10` and `.hlg` ask for one. Dolby Vision is never made, because it needs per-scene metadata a converted picture does not have; a Dolby Vision display takes HDR10.
+- `strength` (`SDRToHDRStrength`): `.subtle`, `.standard` or `.strong`.
+- `displayPeakNits`: the display's peak. tvOS does not report a TV's, so 1000 is a fair default there; on macOS pass the HDR headroom of the screen the window is on times SDR white. Clamped to 400 to 4000, and to 1000 for HLG.
+
+**What it does.** Every decoded frame runs an inverse tone map on the GPU (`FrameInverseToneMapper`, three kernels on one command buffer):
+
+- the frame is decoded with BT.1886 (gamma 2.4) and moved from its own primaries (BT.709, EBU or SMPTE C) into BT.2020 without stretching the gamut;
+- SDR white lands at 203 nit (BT.2408), and everything below the knee (0.42 to 0.60 of SDR white, by strength) keeps its SDR brightness, so faces, mid-tones and shadows look as graded;
+- above the knee a monotone curve in the PQ domain lifts the highlights. How far depends on the pixel: one well above its neighbourhood (a lamp, a reflection) goes up to the highlight peak, a large bright area (a sky, a white wall) to a lower area peak, so nothing glows. The neighbourhood is a block-average luminance map upsampled joint-bilaterally, which keeps edges from haloing. A bright scene lowers the area peak further, smoothed over about half a second and reset on a scene cut;
+- the gain is applied to all three channels, so hue and saturation are kept. Expanded highlights get a little chroma back, except on skin hues, and a channel past the peak is pulled toward the pixel's luminance rather than clipped;
+- 8-bit steps in flat areas are smoothed before they are stretched (a flash3kyuu-style deband), and the 10-bit output is dithered;
+- the frame goes out as BT.2020 PQ (with HDR10 metadata that states the highlight peak) or HLG.
+
+| Strength | Knee | Highlight peak | Area peak |
+|---|---|---|---|
+| `.subtle` | 0.60 | 600 nit (or the display's) | 305 nit |
+| `.standard` | 0.50 | 1000 nit (or the display's) | 406 nit |
+| `.strong` | 0.42 | the display's peak | 528 nit |
+
+On tvOS the display criteria ask the TV for the HDR format, so Match Dynamic Range has to be on. On macOS and iOS the display layer goes into EDR. The route forces the software path, with the same costs as the picture processing above. Status is published as `$activeSDRToHDR`.
+
+**Not taken** for these, which keep their usual route: a source that is already HDR or Dolby Vision, a display that takes neither HDR10 nor HLG (or not the one asked for), a panel that stays in SDR after the switch (Match Dynamic Range off, HDR off), `upscalesLowResolutionVideo` on, a source that is not 8 or 10-bit 4:2:0 or whose size is unknown, a wireless AirPlay route, a demuxed-audio live stream, an OS before 26, and a title the stage switched itself off for earlier in the process. The load logs one `[SDRToHDR] taken: ...` / `[SDRToHDR] not taken (<reason>)` line.
+
+**It never stops playback.** A frame it cannot convert is delivered as decoded. Repeated failures or a sustained overrun of the frame budget switch it off for the session (`[SDRToHDR] disabled: ...`, `$activeSDRToHDR` with `disabledReason`); frames then play as SDR on the same host.
+
+**Correcting it.** A tuning field, correctable through `reloadAtCurrentPosition(applying:)` on a URL source, which re-runs `load()`. On a custom `IOReader` source, turning it off is honoured in place; turning it on or changing it is refused with `SessionReloadRefusal.sdrToHDRRouteNeedsFreshLoad`.
 
 #### `autoplay`
 
