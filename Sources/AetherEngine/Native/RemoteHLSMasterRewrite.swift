@@ -44,8 +44,8 @@ enum RemoteHLSMasterRewrite {
         case notAPlaylist
         /// A master whose `EXT-X-STREAM-INF` tags have no URI line after them.
         case masterWithoutVariants
-        /// Nothing to inject.
-        case noRenditions
+        /// No rendition to inject and no variant to serve.
+        case nothingToServe
     }
 
     /// Rewrite `originPlaylist` into a master that can be served from the loopback origin.
@@ -58,46 +58,73 @@ enum RemoteHLSMasterRewrite {
     static func rewrite(originPlaylist: String,
                         originURL: URL,
                         renditions: [Rendition],
-                        mediaPlaylistBandwidth: Int = 5_000_000) throws -> String {
+                        mediaPlaylistBandwidth: Int = 5_000_000,
+                        servedVariant: ServedVariant? = nil) throws -> String {
         try rewriteDeclaringNames(originPlaylist: originPlaylist, originURL: originURL,
                                   renditions: renditions,
-                                  mediaPlaylistBandwidth: mediaPlaylistBandwidth).master
+                                  mediaPlaylistBandwidth: mediaPlaylistBandwidth,
+                                  servedVariant: servedVariant).master
     }
+
+    /// AE#1122: a variant the loopback origin serves itself, because the proxy already fetched it.
+    /// Every variant line that resolves to `originURL` is written as `localURI` instead, which stays
+    /// relative for the same reason the rendition URIs do (the AirPlay host swap).
+    struct ServedVariant: Equatable, Sendable {
+        var originURL: URL
+        var localURI: String
+    }
+
+    /// Where `HLSLocalServer` serves the variant the proxy fetched.
+    static let servedVariantURI = "origin_variant.m3u8"
 
     /// The rewritten master, and the NAME it declares for each rendition, in `renditions` order.
     struct Rewritten: Equatable, Sendable {
         var master: String
         var renditionNames: [String]
+        /// AE#1122: whether a variant line was pointed at `ServedVariant.localURI`. False when no
+        /// variant line resolved to the served one, and then nothing may be served in its place.
+        var servesVariant = false
     }
 
     /// `rewrite`, also answering with the exact NAME each rendition was written under. The engine
     /// selects an injected rendition by that NAME and hides it from the legible list by it, so it has
     /// to key on what the master says, not on the name it asked for (audit NAT-2): a sidecar that
     /// repeats another's name, or the origin's, is written with a disambiguator.
+    ///
+    /// AE#1122: `renditions` may be empty when there is a `servedVariant`. The master then only moves
+    /// that variant onto the loopback origin, and declares no subtitles group the origin did not.
     static func rewriteDeclaringNames(originPlaylist: String,
                                       originURL: URL,
                                       renditions: [Rendition],
-                                      mediaPlaylistBandwidth: Int = 5_000_000) throws -> Rewritten {
-        guard !renditions.isEmpty else { throw Refusal.noRenditions }
+                                      mediaPlaylistBandwidth: Int = 5_000_000,
+                                      servedVariant: ServedVariant? = nil) throws -> Rewritten {
+        guard !renditions.isEmpty || servedVariant != nil else { throw Refusal.nothingToServe }
+        // The group variants without one are pointed at; none when there is nothing to inject.
+        let ownGroup: String? = renditions.isEmpty ? nil : injectedGroupID
         let lines = originPlaylist.components(separatedBy: .newlines)
         guard lines.contains(where: { $0.trimmingCharacters(in: .whitespaces).hasPrefix("#EXTM3U") }) else {
             throw Refusal.notAPlaylist
         }
         guard lines.contains(where: { $0.hasPrefix("#EXT-X-STREAM-INF:") }) else {
             let names = declaredNames(for: renditions, taken: [])
+            let variantLine = variantURI(originURL.absoluteString, servedVariant: servedVariant)
             return Rewritten(
-                master: wrapMediaPlaylist(originURL: originURL, renditions: renditions, names: names,
-                                          bandwidth: mediaPlaylistBandwidth),
-                renditionNames: names)
+                master: wrapMediaPlaylist(renditions: renditions, names: names, ownGroup: ownGroup,
+                                          bandwidth: mediaPlaylistBandwidth, variantLine: variantLine),
+                renditionNames: names,
+                servesVariant: variantLine != originURL.absoluteString)
         }
-        return try rewriteMaster(lines: lines, originURL: originURL, renditions: renditions)
+        return try rewriteMaster(lines: lines, originURL: originURL, renditions: renditions,
+                                 ownGroup: ownGroup, servedVariant: servedVariant)
     }
 
     // MARK: - Master
 
     private static func rewriteMaster(lines: [String],
                                       originURL: URL,
-                                      renditions: [Rendition]) throws -> Rewritten {
+                                      renditions: [Rendition],
+                                      ownGroup: String?,
+                                      servedVariant: ServedVariant?) throws -> Rewritten {
         // Which groups the injected renditions have to join: every SUBTITLES group the origin declares
         // (a variant references exactly one, and different variants may reference different ones), plus
         // our own group if any variant references none.
@@ -114,18 +141,22 @@ enum RemoteHLSMasterRewrite {
             $0.hasPrefix("#EXT-X-STREAM-INF:") && HLSPlaylistParser.attribute("SUBTITLES", in: $0) == nil
         }
         var targetGroups = originGroups
-        if variantsWithoutGroup || targetGroups.isEmpty {
-            if !targetGroups.contains(injectedGroupID) { targetGroups.append(injectedGroupID) }
+        if let ownGroup, variantsWithoutGroup || targetGroups.isEmpty, !targetGroups.contains(ownGroup) {
+            targetGroups.append(ownGroup)
         }
 
         var out: [String] = []
         var injected = false
         var expectVariantURI = false
         var sawVariantURI = false
+        var servesVariant = false
         for line in lines {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if expectVariantURI, !trimmed.isEmpty, !trimmed.hasPrefix("#") {
-                out.append(absolute(trimmed, against: originURL))
+                let resolved = absolute(trimmed, against: originURL)
+                let written = variantURI(resolved, servedVariant: servedVariant)
+                if written != resolved { servesVariant = true }
+                out.append(written)
                 expectVariantURI = false
                 sawVariantURI = true
                 continue
@@ -138,36 +169,67 @@ enum RemoteHLSMasterRewrite {
                                                      groups: targetGroups))
                     injected = true
                 }
-                out.append(withSubtitlesGroup(trimmed))
+                out.append(withSubtitlesGroup(trimmed, ownGroup: ownGroup))
                 expectVariantURI = true
                 continue
             }
-            out.append(rewriteURIAttribute(in: line, against: originURL))
+            out.append(rewriteURIAttribute(in: line, against: originURL, tags: uriBearingTags))
         }
         guard sawVariantURI else { throw Refusal.masterWithoutVariants }
-        return Rewritten(master: out.joined(separator: "\n") + "\n", renditionNames: names)
+        return Rewritten(master: out.joined(separator: "\n") + "\n", renditionNames: names,
+                         servesVariant: servesVariant)
     }
 
     /// A variant that already names a SUBTITLES group keeps it (the injected renditions joined that
-    /// group); one that names none is pointed at ours.
-    private static func withSubtitlesGroup(_ streamInf: String) -> String {
-        guard HLSPlaylistParser.attribute("SUBTITLES", in: streamInf) == nil else { return streamInf }
-        return streamInf + ",SUBTITLES=\"\(injectedGroupID)\""
+    /// group); one that names none is pointed at ours, if there is one.
+    private static func withSubtitlesGroup(_ streamInf: String, ownGroup: String?) -> String {
+        guard let ownGroup, HLSPlaylistParser.attribute("SUBTITLES", in: streamInf) == nil else {
+            return streamInf
+        }
+        return streamInf + ",SUBTITLES=\"\(ownGroup)\""
     }
 
     // MARK: - Media playlist wrap
 
-    private static func wrapMediaPlaylist(originURL: URL,
-                                          renditions: [Rendition],
+    private static func wrapMediaPlaylist(renditions: [Rendition],
                                           names: [String],
-                                          bandwidth: Int) -> String {
+                                          ownGroup: String?,
+                                          bandwidth: Int,
+                                          variantLine: String) -> String {
         var lines = ["#EXTM3U", "#EXT-X-INDEPENDENT-SEGMENTS"]
-        lines.append(contentsOf: mediaTags(renditions: renditions,
-                                           names: names,
-                                           groups: [injectedGroupID]))
-        lines.append("#EXT-X-STREAM-INF:BANDWIDTH=\(bandwidth),SUBTITLES=\"\(injectedGroupID)\"")
-        lines.append(originURL.absoluteString)
+        let groups = ownGroup.map { [$0] } ?? []
+        lines.append(contentsOf: mediaTags(renditions: renditions, names: names, groups: groups))
+        lines.append(withSubtitlesGroup("#EXT-X-STREAM-INF:BANDWIDTH=\(bandwidth)", ownGroup: ownGroup))
+        lines.append(variantLine)
         return lines.joined(separator: "\n") + "\n"
+    }
+
+    private static func variantURI(_ resolved: String, servedVariant: ServedVariant?) -> String {
+        guard let servedVariant, resolved == servedVariant.originURL.absoluteString else { return resolved }
+        return servedVariant.localURI
+    }
+
+    // MARK: - Served variant
+
+    /// AE#1122: a media playlist moved onto the loopback origin, with every URI it carries made absolute
+    /// against the URL it was fetched from, so the segments, the init (`EXT-X-MAP`) and any key are
+    /// still fetched from the origin. Unlike the master's tag list, any tag's `URI=` counts here.
+    static func absolutizedMediaPlaylist(_ body: String, against base: URL) -> String {
+        var out: [String] = []
+        // Split on \n and drop a trailing \r: splitting on any newline reads CRLF as one Character and
+        // a blank line between every real one.
+        for rawLine in body.components(separatedBy: "\n") {
+            let line = rawLine.hasSuffix("\r") ? String(rawLine.dropLast()) : rawLine
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty {
+                out.append(line)
+            } else if trimmed.hasPrefix("#") {
+                out.append(rewriteURIAttribute(in: line, against: base, tags: nil))
+            } else {
+                out.append(absolute(trimmed, against: base))
+            }
+        }
+        return out.joined(separator: "\n")
     }
 
     // MARK: - EXT-X-MEDIA
@@ -248,8 +310,9 @@ enum RemoteHLSMasterRewrite {
         "#EXT-X-MEDIA:", "#EXT-X-I-FRAME-STREAM-INF:", "#EXT-X-SESSION-KEY:", "#EXT-X-SESSION-DATA:"
     ]
 
-    private static func rewriteURIAttribute(in line: String, against base: URL) -> String {
-        guard uriBearingTags.contains(where: { line.hasPrefix($0) }),
+    /// `tags` nil means any tag's `URI=` counts.
+    private static func rewriteURIAttribute(in line: String, against base: URL, tags: [String]?) -> String {
+        guard tags?.contains(where: { line.hasPrefix($0) }) ?? true,
               let uri = HLSPlaylistParser.attribute("URI", in: line), !uri.isEmpty else { return line }
         let resolved = absolute(uri, against: base)
         guard resolved != uri else { return line }

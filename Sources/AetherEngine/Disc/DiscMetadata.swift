@@ -14,19 +14,162 @@ public struct TitleInfo: Identifiable, Sendable, Equatable {
     public let chapterCount: Int
     /// Blu-ray: the playlist file this title is, as the disc lists it ("00800.mpls"). Unlike `id`, it
     /// names something on the disc, so a host can store it, recognize the title at a later open, and
-    /// pass it back as `DiscDirectoryReader.preferredPlaylist`. Nil for a DVD title.
+    /// pass it back as `load(..., discPlaylist:)`, `selectTitle(playlist:)` or
+    /// `DiscDirectoryReader.preferredPlaylist`. Nil for a DVD title.
     public let playlist: String?
     /// DVD: the title set (the `NN` of `VTS_NN_*`) whose VOBs this title plays. Nil for a Blu-ray title.
     public let titleSet: Int?
+    /// Blu-ray: the playlist's PlayItems in play order, as the playlist declares them (AE#1172). A
+    /// "play all" playlist lists the other titles' clips in a row, and two playlists with the same
+    /// clip ids and times are the same title. Empty for a DVD title.
+    public let clips: [DiscClipInfo]
+    /// Blu-ray: the streams the PlayItems' STN tables declare, merged by PID (AE#1172).
+    /// Read from the playlist alone, so it is there for every title without opening a clip. Empty for
+    /// a DVD title, and when the playlist declares none.
+    public let streams: [DiscStreamInfo]
 
     public init(id: Int, name: String, durationSeconds: Double, chapterCount: Int,
-                playlist: String? = nil, titleSet: Int? = nil) {
+                playlist: String? = nil, titleSet: Int? = nil,
+                clips: [DiscClipInfo] = [], streams: [DiscStreamInfo] = []) {
         self.id = id
         self.name = name
         self.durationSeconds = durationSeconds
         self.chapterCount = chapterCount
         self.playlist = playlist
         self.titleSet = titleSet
+        self.clips = clips
+        self.streams = streams
+    }
+}
+
+/// One PlayItem of a Blu-ray playlist: which clip it plays and which part of it (AE#1172).
+///
+/// The times are the playlist's own numbers, on the clip's clock, in 45 kHz ticks. They are exact, so
+/// two playlists play the same part of a clip when `clipID`, `inTicks` and `outTicks` match. Compare
+/// those, not whole values: the first item's `connectionCondition` is arbitrary. Playback cuts each part at the
+/// clip's keyframes (AE#1169), so what plays can start and end a few frames inside these times.
+public struct DiscClipInfo: Sendable, Equatable {
+    /// The clip's five-digit name, "00001" for `BDMV/STREAM/00001.m2ts`.
+    public let clipID: String
+    /// `IN_time`: where the PlayItem starts on the clip's clock, 45 kHz ticks.
+    public let inTicks: UInt64
+    /// `OUT_time`: where it stops, 45 kHz ticks.
+    public let outTicks: UInt64
+    /// `ref_to_STC_id`: which run of one continuous clock in the clip the times are on. A clip whose
+    /// clock restarts holds the same times twice.
+    public let stcID: Int
+    /// `connection_condition`: how this PlayItem joins the one before it. 1 is a plain cut, 5 and 6
+    /// are seamless (5 with a clean break in the stream, 6 continuing it). Meaningless on the first.
+    public let connectionCondition: Int
+
+    public init(clipID: String, inTicks: UInt64, outTicks: UInt64, stcID: Int, connectionCondition: Int) {
+        self.clipID = clipID
+        self.inTicks = inTicks
+        self.outTicks = outTicks
+        self.stcID = stcID
+        self.connectionCondition = connectionCondition
+    }
+
+    /// The part's length in seconds, `OUT_time` minus `IN_time`.
+    public var durationSeconds: Double {
+        outTicks >= inTicks ? Double(outTicks - inTicks) / discTickRate : 0
+    }
+}
+
+/// One stream a Blu-ray playlist declares in its STN table (AE#1172).
+public struct DiscStreamInfo: Sendable, Equatable {
+    public enum Kind: Sendable, Equatable {
+        case video
+        case audio
+        /// A subtitle: PG (bitmap) or a text subtitle, coding types 0x90 and 0x92.
+        case subtitle
+        /// IG, the disc's interactive menus. Not a track the engine plays.
+        case interactiveGraphics
+    }
+
+    public let kind: Kind
+    /// The elementary stream's PID in the clip's transport stream, 0x1011 for the usual main video.
+    public let pid: Int
+    /// The STN `stream_coding_type`, 0x1B for H.264 or 0x86 for DTS-HD MA (BD-ROM 3.0, 5.4.4.3.2).
+    public let codingType: Int
+    /// The codec under the name `TrackInfo.codec` uses ("hevc", "truehd", "hdmv_pgs_subtitle"), nil
+    /// for a coding type with no libavcodec codec (IG, MVC). DTS, DTS-HD HR and DTS-HD MA all read
+    /// "dts", as they do in a demuxed track; `codingType` tells them apart.
+    public let codec: String?
+    /// The ISO 639-2 code the table declares, nil for video and for an unset or "und" code.
+    public let language: String?
+
+    public init(kind: Kind, pid: Int, codingType: Int, codec: String?, language: String?) {
+        self.kind = kind
+        self.pid = pid
+        self.codingType = codingType
+        self.codec = codec
+        self.language = language
+    }
+}
+
+/// What a Blu-ray's title list leaves out of `BDMV/PLAYLIST`, and why (AE#1255).
+///
+/// Every `.mpls` in the directory is either a title in `discTitles` or an entry in `excluded`. A host
+/// that stores a disc's titles can then tell a playlist the engine dropped by rule from one it never
+/// read, and `isComplete` says whether the scan reached every entry.
+public struct DiscPlaylistInventory: Sendable, Equatable {
+    /// Playlists that are not titles, sorted by file name. After a scan stop, at most 4,000 of them.
+    public let excluded: [ExcludedDiscPlaylist]
+    /// Why the scan ended before the last entry, nil when it looked at all of them.
+    public let scanStop: ScanStop?
+
+    /// The scan looked at every playlist, so a playlist missing from `discTitles` is missing by rule.
+    public var isComplete: Bool { scanStop == nil }
+
+    public enum ScanStop: String, Sendable, Equatable {
+        /// More than 4,000 `.mpls` entries.
+        case fileLimit
+        /// More than 32 MB of playlist data in total.
+        case byteLimit
+        /// More than 500,000 PlayItems across the playlists kept.
+        case playItemLimit
+        /// 16 unreadable playlists in a row, which means the source went away.
+        case unreadableRun
+        /// The PLAYLIST directory itself could be read only in part, so playlists may be missing from
+        /// it without a name.
+        case directoryIncomplete
+        /// A disc folder opened with `preferredPlaylist` reads that one playlist and no other.
+        case preferredPlaylistOnly
+    }
+
+    public init(excluded: [ExcludedDiscPlaylist], scanStop: ScanStop?) {
+        self.excluded = excluded
+        self.scanStop = scanStop
+    }
+}
+
+/// One playlist the title list leaves out (AE#1255).
+public struct ExcludedDiscPlaylist: Sendable, Equatable {
+    /// The file name as the disc lists it ("00802.mpls").
+    public let playlist: String
+    public let reason: Reason
+
+    public enum Reason: String, Sendable, Equatable {
+        /// Parsed, but shorter than 10 s (menus, warnings, logos).
+        case tooShort
+        /// Parsed, but one clip repeated over and over makes up most of its PlayItems. Anti-rip discs pad
+        /// their playlists with these.
+        case repeatedClipDecoy
+        /// Its bytes could not be read in full, or it has none.
+        case unreadable
+        /// Read in full, but not a valid `.mpls`.
+        case unparsable
+        /// It declares more than 8 MB, far beyond any real playlist, so it is not read.
+        case tooLarge
+        /// The scan stopped before it kept this one (see `DiscPlaylistInventory.scanStop`). Usually it
+        /// was never read. The one playlist that crossed the PlayItem bound was read, and is dropped too.
+        case notScanned
+    }
+
+    public init(playlist: String, reason: Reason) {
+        self.playlist = playlist
+        self.reason = reason
     }
 }
 
@@ -90,8 +233,17 @@ struct DiscTitle: Sendable, Equatable {
     /// Blu-ray: each play item's `in_time` (45 kHz, on its clip's own clock), parallel to `bdClipIDs`.
     /// A seek by the clips' EP maps turns title time back into clip time with it (`DiscSeekTable`).
     let bdClipInTimes: [UInt64]?
+    /// Blu-ray: each play item's `out_time` (45 kHz, on its clip's own clock), parallel to `bdClipIDs`.
+    /// With `bdClipInTimes` it limits the bytes a play item plays to its part of the clip (AE#1169).
+    let bdClipOutTimes: [UInt64]?
+    /// Blu-ray: each play item's `ref_to_STC_id`, parallel to `bdClipIDs` (AE#1169).
+    let bdClipSTCIDs: [Int]?
     /// Blu-ray: the `.mpls` file name this title came from, as the disc lists it (#1034).
     let bdPlaylist: String?
+    /// Blu-ray: each play item's `connection_condition`, parallel to `bdClipIDs` (AE#1172).
+    let bdConnectionConditions: [Int]?
+    /// Blu-ray: the first play item's STN table (AE#1172).
+    let bdStreams: [MPLSStream]
 
     init(id: Int, durationTicks: UInt64, chapters: [DiscChapter] = [],
          bdClipIDs: [String]? = nil, bdClipSubtractTicks: [Int64]? = nil,
@@ -100,7 +252,11 @@ struct DiscTitle: Sendable, Equatable {
          streamLanguages: [Int: String] = [:],
          dvdSubpictureStreamIDs: [Int]? = nil,
          bdClipInTimes: [UInt64]? = nil,
-         bdPlaylist: String? = nil) {
+         bdClipOutTimes: [UInt64]? = nil,
+         bdClipSTCIDs: [Int]? = nil,
+         bdPlaylist: String? = nil,
+         bdConnectionConditions: [Int]? = nil,
+         bdStreams: [MPLSStream] = []) {
         self.id = id
         self.durationTicks = durationTicks
         self.chapters = chapters
@@ -112,7 +268,24 @@ struct DiscTitle: Sendable, Equatable {
         self.streamLanguages = streamLanguages
         self.dvdSubpictureStreamIDs = dvdSubpictureStreamIDs
         self.bdClipInTimes = bdClipInTimes
+        self.bdClipOutTimes = bdClipOutTimes
+        self.bdClipSTCIDs = bdClipSTCIDs
         self.bdPlaylist = bdPlaylist
+        self.bdConnectionConditions = bdConnectionConditions
+        self.bdStreams = bdStreams
+    }
+}
+
+extension DiscTitle {
+    /// The same title with another duration and chapter list: a Blu-ray title whose play items are cut
+    /// to keyframes plays a little less than its playlist says (AE#1169).
+    func retimed(durationTicks: UInt64, chapters: [DiscChapter]) -> DiscTitle {
+        DiscTitle(id: id, durationTicks: durationTicks, chapters: chapters, bdClipIDs: bdClipIDs,
+                  bdClipSubtractTicks: bdClipSubtractTicks, bdClipCumulativeBeforeTicks: bdClipCumulativeBeforeTicks,
+                  dvdVTSN: dvdVTSN, dvdTitleNumber: dvdTitleNumber, streamLanguages: streamLanguages,
+                  dvdSubpictureStreamIDs: dvdSubpictureStreamIDs, bdClipInTimes: bdClipInTimes,
+                  bdClipOutTimes: bdClipOutTimes, bdClipSTCIDs: bdClipSTCIDs, bdPlaylist: bdPlaylist,
+                  bdConnectionConditions: bdConnectionConditions, bdStreams: bdStreams)
     }
 }
 
@@ -217,9 +390,13 @@ struct DiscInfo: Sendable {
     let seekTable: DiscSeekTable?
     /// The selected DVD title's time map (VTS_TMAPT); nil for Blu-ray and for a disc without one.
     let dvdTimeMap: DVDTimeMap?
+    /// Blu-ray: the playlists that are not titles, and why (AE#1255). Nil for a DVD.
+    let playlistInventory: DiscPlaylistInventory?
 
     init(reader: IOReader, formatHint: String, titles: [DiscTitle], selectedTitleIndex: Int,
-         clipTimeline: [ClipSpan] = [], seekTable: DiscSeekTable? = nil, dvdTimeMap: DVDTimeMap? = nil) {
+         clipTimeline: [ClipSpan] = [], seekTable: DiscSeekTable? = nil, dvdTimeMap: DVDTimeMap? = nil,
+         playlistInventory: DiscPlaylistInventory? = nil) {
+        self.playlistInventory = playlistInventory
         self.seekTable = seekTable
         self.dvdTimeMap = dvdTimeMap
         self.reader = reader
@@ -247,8 +424,58 @@ extension DiscTitle {
             durationSeconds: Double(durationTicks) / discTickRate,
             chapterCount: chapters.count,
             playlist: bdPlaylist,
-            titleSet: dvdVTSN
+            titleSet: dvdVTSN,
+            clips: clipInfos(),
+            streams: bdStreams.map(\.streamInfo)
         )
+    }
+
+    /// The play items as the playlist declares them. Empty when any parallel list is missing or
+    /// short, so no field is ever a stand-in value.
+    private func clipInfos() -> [DiscClipInfo] {
+        guard let ids = bdClipIDs, let ins = bdClipInTimes, let outs = bdClipOutTimes,
+              let stcs = bdClipSTCIDs, let conditions = bdConnectionConditions,
+              [ins.count, outs.count, stcs.count, conditions.count].allSatisfy({ $0 == ids.count })
+        else { return [] }
+        return ids.indices.map { k in
+            DiscClipInfo(clipID: ids[k], inTicks: ins[k], outTicks: outs[k],
+                         stcID: stcs[k], connectionCondition: conditions[k])
+        }
+    }
+}
+
+extension MPLSStream {
+    var streamInfo: DiscStreamInfo {
+        let publicKind: DiscStreamInfo.Kind
+        switch kind {
+        case .video: publicKind = .video
+        case .audio: publicKind = .audio
+        case .presentationGraphics: publicKind = .subtitle
+        case .interactiveGraphics: publicKind = .interactiveGraphics
+        }
+        return DiscStreamInfo(kind: publicKind, pid: pid, codingType: codingType,
+                              codec: Self.codecName(codingType: codingType), language: language)
+    }
+
+    /// The libavcodec name FFmpeg's MPEG-TS demuxer gives a Blu-ray stream of this coding type, so a
+    /// stream here reads like the demuxed `TrackInfo` of the same stream.
+    static func codecName(codingType: Int) -> String? {
+        switch codingType {
+        // FFmpeg's MPEG-TS demuxer opens stream type 0x01 as MPEG-2 video too.
+        case 0x01, 0x02: return "mpeg2video"
+        case 0x1B: return "h264"
+        case 0x24: return "hevc"
+        case 0xEA: return "vc1"
+        case 0x03, 0x04: return "mp3"
+        case 0x80: return "pcm_bluray"
+        case 0x81: return "ac3"
+        case 0x82, 0x85, 0x86, 0xA2: return "dts"
+        case 0x83: return "truehd"
+        case 0x84, 0xA1: return "eac3"
+        case 0x90: return "hdmv_pgs_subtitle"
+        case 0x92: return "hdmv_text_subtitle"
+        default: return nil
+        }
     }
 }
 

@@ -14,7 +14,7 @@ How to add AetherEngine to an app, what it needs, and how to turn on the optiona
 Swift Package Manager:
 
 ```swift
-.package(url: "https://github.com/superuser404notfound/AetherEngine", from: "7.70.0")
+.package(url: "https://github.com/superuser404notfound/AetherEngine", from: "7.84.0")
 ```
 
 Then link the `AetherEngine` product. Add `AetherEngineSMB` too if you want to play from SMB shares ([guide.md › SMB shares](guide.md#smb-shares)).
@@ -25,14 +25,14 @@ Next step: [guide.md › First player](guide.md#first-player).
 
 | | Supported |
 | --- | --- |
-| iOS | 18.0 |
-| tvOS | 18.0 |
-| macOS | 15.0 |
+| iOS | 17.4 |
+| tvOS | 17.4 |
+| macOS | 14.4 |
 | visionOS | 1.0 |
 | Swift | 6.4 |
 | Xcode | 27.0 |
 
-**Toolchain.** The Swift and Xcode rows are the toolchain CI builds and tests with (GitHub's `xcode-27` image). Older toolchains are not supported. The OS floor stays at iOS / tvOS 18 and macOS 15, with newer calls behind `#available`.
+**Toolchain.** The Swift and Xcode rows are the toolchain CI builds and tests with (GitHub's `xcode-27` image). Older toolchains are not supported. The OS floor is iOS / tvOS 17.4 and macOS 14.4, with newer calls behind `#available`. Every build checks those calls against the floor, so a call that needs a newer OS without a check does not compile.
 
 What CI runs:
 
@@ -41,8 +41,16 @@ What CI runs:
 | `ci.yml` | Every change | Tests on macOS with and without the optional components, builds the test target for the iOS and tvOS Simulator, and checks the doc links |
 | `ci-extended.yml` | Nightly, and before each release | Release build, visionOS, the device SDKs with every optional component, a test pass on a one-thread pool, and the probe harnesses |
 | `xcode26-compat.yml` | Weekly (best effort), and before each release | Builds the package for tvOS and iOS with Xcode 26.3 (Swift 6.2). A break there is known before a release ships, but it does not block one. |
+| `floor-smoke.yml` | Weekly (best effort), and before each release | Plays a VP9 and an H.264 clip on the iOS 17.5 and tvOS 17.5 Simulators ([Probes/FloorSmoke](../Probes/FloorSmoke/README.md)), so the code paths below 18 run somewhere. |
 
-**Older OS versions.** The 7.x line raised the floor from iOS 16, tvOS 17 and macOS 14. A project that still supports those pins the 6.x line with `.upToNextMajor(from: "6.89.1")`.
+**Below iOS / tvOS 18 and macOS 15.** Playback works the same. Two things differ:
+
+- Engine tasks that block their thread (a demuxer open, a packet read) run on Swift's cooperative pool, because task executors arrived in 18. A blocked task holds one of its threads, so a busy session can slow other async work in the app. See [Blocking work and the cooperative pool](architecture.md#blocking-work-and-the-cooperative-pool).
+- On iOS and tvOS 17 the binaural headphone render cannot switch head tracking off, because that switch arrived in 18. Whether the mixer tracks the head there is not measured.
+
+The software path draws through the layer's video renderer on every OS. `floor-smoke.yml` plays it weekly on the iOS 17.5 and tvOS 17.5 Simulators. The native AVPlayer path is checked only on 18 and newer, because the Simulator has no hardware decoders.
+
+**Older OS versions.** 7.0.0 raised the floor to iOS / tvOS 18 and macOS 15, and the next 7.x release lowers it again to 17.4 and 14.4. Below that, a project pins the 6.x line with `.upToNextMajor(from: "6.89.1")`.
 
 **AV1 / VP9 registration on older Xcode.** `VTRegisterSupplementalVideoDecoderIfAvailable` first appears in the mobile SDKs of Xcode 26.2. A narrow compile-time guard handles older stock Xcode:
 
@@ -62,7 +70,7 @@ Five components are only compiled when a host asks for them. Each sits behind a 
 | `TrueHDObjectAudio` | [LibTrueHD](https://github.com/superuser404notfound/LibTrueHD) and the bed regression | TrueHD Atmos keeps the channel bridge whatever `objectAudioRendering` asks |
 | `DTSXObjectAudio` | the DTS:X decoder (FFmpeg's `dca` with FFmpegBuild's height patch, no extra library) and the bed regression that builds the layout from its 7.1 bed | DTS:X keeps the channel bridge whatever `objectAudioRendering` asks |
 | `DualLayerDolbyVision` | the Profile 7 FEL dual-layer composer (`DualLayerVideoDecoder`, its Metal composer and the per-frame display metadata); not recommended for distributed apps, see below | a Profile 7 source keeps the native route whatever `preferDualLayerDolbyVision` asks |
-| `DolbyVisionStillReshaping` | the reshaping that turns a Dolby Vision Profile 5 / AV1 Profile 10.0 frame into a still | such a source has no scrub stills, I-frame stills or held picture (`supportsCacheBackedStills` is false); playback is unaffected |
+| `DolbyVisionStillReshaping` | the reshaping that turns a Dolby Vision Profile 5 / AV1 Profile 10.0 frame into a still | such a source has no scrub stills or I-frame stills (`supportsCacheBackedStills` is false), and a held picture comes through the compositor instead of a reshaped still; playback is unaffected |
 | `DolbyVisionFelCurves` | the fold of a Profile 7 FEL enhancement layer into the Profile 8.1 RPU on the native route (the stream's mapping kept, the luma residual added to its luma curve per scene) ([Dolby Vision FEL › Curve fold](dolby-vision-fel.md#7-curve-fold-on-the-native-route)) | the native route's Profile 8.1 conversion drops the enhancement layer |
 
 In the table, the channel bridge is the default audio handling (decode, then re-encode as plain channels without heights). The bed regression builds the height layout from the stream's own lossless 7.1, steered by its objects or heights.
@@ -71,6 +79,8 @@ In the table, the channel bridge is the default audio handling (decode, then re-
 
 - `TrueHD Atmos rendering requested but not built in (TrueHDObjectAudio trait off)`
 - `DV P7 dual-layer route: not taken (built without the DualLayerDolbyVision trait)`
+
+One part of `DTSXObjectAudio` does not depend on the trait. The height decoder is FFmpegBuild's patch to libavcodec, which every build links. With the trait off the engine never turns it on, but the code still ships. To leave it out of the binary too, build FFmpegBuild with `--without-dtsx-heights` and point SwiftPM at that build ([FFmpegBuild README](https://github.com/superuser404notfound/FFmpegBuild#building-without-the-dtsx-height-patch)). With the trait on against such a build, the session log says `no x_heights option` and DTS:X keeps the channel bridge.
 
 To hide a setting your build cannot honour, ask `AetherEngine.OptionalComponent`, for example `AetherEngine.OptionalComponent.dualLayerDolbyVision.isBuiltIn`.
 
@@ -95,7 +105,7 @@ How each works and how close the fold gets to the composed picture: [Dolby Visio
 List the traits on the package dependency:
 
 ```swift
-.package(url: "https://github.com/superuser404notfound/AetherEngine", from: "7.70.0",
+.package(url: "https://github.com/superuser404notfound/AetherEngine", from: "7.84.0",
          traits: ["TrueHDObjectAudio", "DTSXObjectAudio", "DolbyVisionFelCurves", "DolbyVisionStillReshaping"])
 ```
 
@@ -131,7 +141,12 @@ The first `AetherEngine()` in the process logs which FFmpeg answered, once. Inst
 [FFmpeg] libavcodec 62.28.102, libavformat 62.6.100, libavutil 60.13.100, libswresample 6.0.100
 ```
 
-When a major version does not match the headers the engine compiled against, that line becomes an `ERROR:` naming the mismatch, the likely cause, and the two commands that show it:
+The line becomes an `ERROR:` in two cases. Each names what is wrong, the likely cause, and the two commands that show it:
+
+- A library's major version does not match the headers the engine compiled against.
+- A library is served by an image other than FFmpegBuild's `AetherLib*` framework, even with a matching major. The engine asks dyld (`dladdr`) which binary its `<lib>_version()` call landed in.
+
+The second case exists because a matching major says nothing about which codecs the other build includes. Example (AE#1281): an app linking VLCKit 4 got an FFmpeg with the same majors but without libzvbi, so every DVB teletext track ended in `noDecoderRegistered`, and the version check stayed quiet.
 
 ```
 $ nm -m <executable> | grep _avcodec_find_encoder     # which binary wins
@@ -198,4 +213,4 @@ AetherEngine uses [Semantic Versioning](https://semver.org). The public API (eve
 | Minor | Adds public API or codec / format support |
 | Patch | Fixes bugs, no public API change |
 
-Teams that want to opt into minor versions explicitly pin `.upToNextMinor(from: "7.70.0")`.
+Teams that want to opt into minor versions explicitly pin `.upToNextMinor(from: "7.84.0")`.

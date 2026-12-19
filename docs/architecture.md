@@ -93,8 +93,8 @@ The engine picks at load (`load(url:)` / `load(source:)`), in this order:
 
 1. **Audio-only**, when `LoadOptions.audioOnly` is set.
 2. Otherwise **by the video codec** (`VideoRoutingPolicy`).
-   - The native side is an allowlist of what AVPlayer's HLS-fMP4 pipeline reliably accepts: HEVC, progressive H.264 and, on devices with a hardware AV1 decoder, AV1.
-   - Everything else goes to the software host: AV1 without hardware decode, VP9, VP8, MPEG-4 Part 2, MPEG-2, VC-1, interlaced H.264 (for deinterlacing, except while an AirPlay receiver that shows video holds the route, AE#1070), profiles VideoToolbox cannot decode, and every other codec.
+   - The native side is an allowlist of what AVPlayer's HLS-fMP4 pipeline reliably accepts: HEVC, progressive H.264 and, on devices with a hardware AV1 decoder, AV1 (not on tvOS, AE#1144).
+   - Everything else goes to the software host: AV1 without hardware decode or on tvOS, VP9, VP8, MPEG-4 Part 2, MPEG-2, VC-1, interlaced H.264 (for deinterlacing, except while an AirPlay receiver that shows video holds the route, AE#1070), profiles VideoToolbox cannot decode, and every other codec.
    - The full per-codec table, with the reason for each row, is in [formats.md, Software decode](formats.md#software-decode) and [Hardware decode](formats.md#hardware-decode).
 3. **How the source reaches AVPlayer.** Remote HLS can go to AVPlayer directly. HLS the engine reads itself feeds the loopback. MPEG-DASH becomes a virtual MP4 file. See [Native route variants](architecture-native.md#native-route-variants).
 4. **Optional stages**, all opt-in: low-resolution upscaling, picture processing (the HDR10 tone map) and Dolby Vision FEL composition (all three can move a session onto the software path), the FEL curve fold, rendered object audio, the I-frame rendition and live recording. See [Optional video stages](architecture-software.md#optional-video-stages), [Audio routes and object audio](architecture-native.md#audio-routes-and-object-audio), [Trick play and scrub stills](architecture-native.md#trick-play-and-scrub-stills) and [Live recording](architecture-native.md#live-recording).
@@ -111,7 +111,7 @@ A few recoveries move a running session to another pipeline:
 
 When the host app sets `LoadOptions.audioOnly`, the engine skips the video machinery: no HLS loopback server, no segment producer, no display layer. Decoding is native first:
 
-- Codecs on the `avPlayerCanDecodeAudio` whitelist hand the source URL straight to a bare `AVPlayer` (`AudioAVPlayerHost`).
+- Codecs on the `avPlayerCanDecodeAudio` whitelist hand the source URL straight to a bare `AVQueuePlayer` (`AudioAVPlayerHost`). It holds one item, and a second one only while a preloaded next item waits behind it (AE#1288).
 - Everything else is demuxed by libavformat and decoded by libavcodec into an `AVSampleBufferAudioRenderer` (`AudioPlaybackHost`).
 
 These cases take the libavcodec route even when the codec is on the whitelist:
@@ -126,15 +126,36 @@ These cases take the libavcodec route even when the codec is on the whitelist:
 | Any FLAC in the raw `flac` container | CoreMedia ignores the `SEEKTABLE`, places a seek by an estimated byte rate, and stamps the requested time on the frame it reached, seconds early on real music (AE#946). FLAC in MP4 seeks exactly. |
 | `LoadOptions.preferredDecodePath = .software` | The host app asked for it. |
 
-`audioOnlyUsesAVPlayer` holds the whole decision. Transport calls (`play` / `pause` / `seek`) go to the active host. `stopInternal` tears it down, so the next load can hand over cleanly to the video path.
+**Atmos without a picture (AE#781).** The libavcodec host takes its producer from the same `SoftwareAudioProducerFactory` as the software video host. With `objectAudioRendering` on, a TrueHD Atmos or DTS:X track is rendered into the speaker bed (`SpatialAudioBridge` behind `SoftwareAPACProducer`) instead of being decoded to its 7.1 presentation, and an E-AC-3 JOC track in a container AVPlayer cannot open reaches the system's Atmos decoder. A Blu-ray audio rip in an `.mka` keeps its heights this way. With the option off nothing changes.
+
+`audioOnlyUsesAVPlayer` holds the whole decision, except that a track the bitstream passthrough policy sends (`bitstreamPolicy`) always takes the FFmpeg host. `audioOnlyRoute` (`AetherEngine+AudioOnlyRoute.swift`) runs it on an opened probe, for a load and for a preloaded next item alike. Transport calls (`play` / `pause` / `seek`) go to the active host. `stopInternal` tears it down, so the next load can hand over cleanly to the video path.
 
 ```
 audioOnly == true
    ├─ whitelisted codec and container, URL source, not .software ──► AVPlayer (AudioAVPlayerHost) ──► AVR / speakers
-   └─ otherwise ──► Demuxer ──► AudioDecoder ──► AVSampleBufferAudioRenderer ──► AVR / speakers
+   └─ otherwise ──► Demuxer ──► AudioDecoder, or the object bed (AE#781) ──► AVSampleBufferAudioRenderer ──► AVR / speakers
 ```
 
 (AVR: the AV receiver.) The AVPlayer audio host survives across tracks and does not pause when the app goes to the background. Now Playing for both audio hosts is under [Now Playing routes](architecture-native.md#now-playing-routes).
+
+#### Joining the next track (AE#1288)
+
+A host can stage the next track with `preloadNext(_:)` (contract: [api › Handing over the next audio track](api.md#handing-over-the-next-audio-track)). `AetherEngine+PreloadNext.swift` owns the slot. It probes the item off the main actor with `audioOnlyRoute`, compares its sample rate and channel layout with the playing item's, and decides `.gapless` or `.fallback`. A gapless item goes to the running host. A fallback item gets a `prewarm` and is loaded with an ordinary `load()` when the current one ends. An item on an origin limited to one request (`preloadDeclineReason`, the rule `atmosConfirmationDeclineReason` applies to every side reader) is not probed or warmed at all and is staged as `.fallback` straight away.
+
+**On the FFmpeg host the join happens in the demux loop** (`AudioPlaybackHost+Join.swift`, `AudioJoinChain.swift`):
+
+1. The loop reads the current item to its end of file and drains the decoder, as before.
+2. It opens the next item if it is a network item (a local file is still open from the probe), builds its decoder and decodes the first buffers. It skips the open when the origin dropped to one request at a time since the preparation.
+3. It compares the decoder's audio route and Atmos activator need with the current item's (`joinKeepsOutputRoute`), then the output format of the first buffers with the last buffer's. A join keeps the renderer and never runs `followAtmosOutput()`, so a route change would leave HDMI in the wrong mode. For a local file the route check already runs when the decoder is built right after the handover, and the engine takes the item back and stages it as `.fallback`. A bridge or Atmos route can decode two matching sources into different output, which only shows here. A mismatch ends the current item without a join, and the engine falls back to a load. A bitstream route on either side (`routesJoin`) is a mismatch too, so a passthrough track always gets a load at the end. The preload sees it first, from the same `bitstreamPolicy` a load reads, and stages such an item as `.fallback`.
+4. It commits. That is one locked step, so a `cancelPreloadedNext()` at the same moment either comes first or is refused. From here the join is final.
+5. Every buffer of the next item is shifted so its first sample lands right after the last one already queued (`AudioJoinTimeline`). The renderer's clock runs on, nothing is re-anchored, and no `.ended` fires.
+
+The loop runs up to 8 s ahead of the clock, so the reader joins long before you hear it. The 250 ms time tick reports the crossing when the clock passes the boundary. Then `currentTime` restarts at 0, `duration`, `metadata`, the chapters and the track list describe the new item, and the engine sends `didAdvanceToPreloaded`.
+
+A seek before the crossing that lands in the current item gives the join back to the chain. The loop rewinds a local next item and joins it again at the end. A network next item goes back to being a URL to open at the end. The seek only wakes a read the loop may have running on it, and the loop closes the reader itself once it is out of that read. A reader closed under a running read fails the read, and the loop would take that for a playback error. After the crossing a seek targets the new item, converted through `AudioJoinTimeline`.
+
+**On the AVPlayer host the next item waits in the queue.** `AudioAVPlayerHost` owns an `AVQueuePlayer`. A gapless item is built like a loaded one (headers, gain tap, Now Playing info) and inserted after the current item. The player's move to it is the crossing, so the host keeps its `MPNowPlayingSession` and its remote commands. At a normal end the host leaves the queue alone, because the player moves on by itself. Only a player that stopped at the end (rate 0, or the item dropped from its queue) gets the queue rebuilt around the next item, which then starts cold. Measured joins: [formats › Gapless joins](formats.md#gapless-joins-between-audio-only-tracks-ae1288).
+
 
 ## Published state
 
@@ -152,10 +173,11 @@ Precedence (highest first): `error > ended > idle > loading > stalled > seeking 
 
 A seek stays visible through `isSeeking` and `seekEvents`. The reader axis is visible nowhere else. On a source that delivers, nothing changes: the reader is `flowing` and a seek reads `.seeking`.
 
-**`.rebuffering`** is a buffer underrun on a healthy connection. Either AVPlayer is waiting to play, or a software pump (a read and feed loop on the software host) has paused its synchronizer (the clock that drives audio and video, see [architecture-software.md](architecture-software.md#software-decoder-pipeline)) to refill. The live feeder pauses at a dry ring, the on-demand loop when its audio lead is used up. `state` stays `.playing` throughout.
+**`.rebuffering`** is a buffer underrun on a healthy connection. Either AVPlayer is waiting to play, or a software pump (a read and feed loop on the software host) has paused its synchronizer (the clock that drives audio and video, see [architecture-software.md](architecture-software.md#software-decoder-pipeline)) to refill. The live feeder pauses at a dry ring, live without a DVR window at a dry source (AE#1121), the on-demand loop when its audio lead is used up. `state` stays `.playing` throughout.
 
 - The software host publishes its pumps' hold as `isRebuffering`. That is folded into `isBuffering` the same way the audio host's wait is, so the phase turns `.rebuffering` the moment the clock stops. A live source that merely pauses therefore reads `.rebuffering`, not `.playing` over a still picture ([history](measurements.md#live-pause-read-as-playing)).
 - When the software on-demand loop pauses, and how it resumes: [architecture-software.md, Rebuffering on the on-demand loop](architecture-software.md#rebuffering-on-the-on-demand-loop).
+- `rebufferProgress` reports how far a rebuffer is from resuming (AE#1168). The software pumps publish their own resume condition (`AudioLookaheadPolicy.rebufferProgress`). On the AVPlayer paths the engine reads AVPlayer's loaded ranges ahead of the on-screen frame, and has a target only when `liveRebufferResumeSeconds` lets `NativeAVPlayerHost` end the hold itself with `playImmediately`. The value follows the phase, not `isBuffering`, because the raw flag is also up during a live join's hold.
 
 **`.stalled(reconnecting:)`** is a problem with the source connection (a drop, or a 429 / 503 backoff) while the `AVIOReader` retries.
 
@@ -192,10 +214,11 @@ Routes the host app did not ask for:
 
 | Transition | Trigger |
 | --- | --- |
-| `.remoteBypass` -> `.loopback` | The carriage watchdog (#168): readyToPlay, but no video track for a master that advertises one (HEVC in MPEG-TS). Mid-session. |
-| `.remoteBypass` -> `.loopback` | #199: the same master's verdict is remembered, so the next load skips the doomed mount entirely. At load time. |
+| `.remoteBypass` -> `.loopback` | The carriage watchdog (#168): readyToPlay, but no video track and no decoded picture for a master that advertises video (HEVC in MPEG-TS). Mid-session. |
+| `.remoteBypass` -> `.loopback` | #199: the same master's verdict is remembered once the ingest opened, so the next load skips the doomed mount entirely. At load time. |
+| (stays `.remoteBypass`) | AE#1221: the watchdog's last reroute opened a stream the ingest could not play (a demuxed audio rendition without audio). For 30 minutes, loads of that master stay native with the watchdog off. At load time. |
 | `.remoteBypass` -> `.loopback` | AE#268: the playlist plus the first segment's PMT identify a finite HEVC-in-MPEG-TS VOD. At load time. |
-| `.remoteBypass` -> `.software` | AE#990: a finite MPEG-TS playlist with `preferredDecodePath = .software`, at load time, or one AVPlayer refused on its media, through the AE#561 rebuild. |
+| `.remoteBypass` -> `.software` | AE#990 and AE#1249: a finite or growing `EVENT` MPEG-TS playlist with `preferredDecodePath = .software`, at load time, or one AVPlayer refused on its media, through the AE#561 rebuild. |
 | `.loopback` -> `.remoteBypass` | AE#154 / AE#246: an HLS playlist reached the loopback path, which cannot demux it. At load time. |
 
 Branch on `videoRoute` where host app behaviour differs per pipeline:
@@ -255,6 +278,8 @@ What stays the same: per-origin caps, FIFO ordering, pacing, cancellation drains
 
 - The task prefers `BlockingExecutor`, which runs its jobs on GCD's global queues. GCD adds a thread when one blocks.
 - Otherwise the task behaves like any detached task: it awaits, hops to the main actor, and can be cancelled.
+- **Below iOS / tvOS 18 and macOS 15 there is no task executor.** The task runs on the pool like a plain `Task.detached`, as every engine task did before this rule.
+- **Its priority is fixed when it is enqueued.** The job lands on the global queue of that QoS, and a caller that awaits it later does not raise it, unlike a plain `Task.detached`. So work a caller waits for gets the caller's priority. The software host's load waited 11.7 s on a `.utility` packet cache setup in a busy test run, and 4.4 s at `.userInitiated`.
 - `BlockingWorkTests` pins both halves, and a test fails the build if a `Task.detached` comes back into `Sources/AetherEngine`.
 
 **Testing it.** `LIBDISPATCH_COOPERATIVE_POOL_STRICT=1` narrows the pool to one thread and reproduces pool exhaustion on any Mac. The full suite has to pass under it. How CI found the problem: [measurements.md, Cooperative pool exhaustion on CI](measurements.md#cooperative-pool-exhaustion-on-ci).
@@ -267,13 +292,14 @@ Bitmap subtitles (subtitles stored as images) are turned into text by OCR. Each 
 
 - `VNImageRequestHandler.perform` blocks while Vision works. Called directly from a Swift task, even `Task.detached`, it can exhaust the cooperative executor. So the embedded and sidecar OCR workers suspend during recognition instead of holding that executor.
 - One process-wide admission slot stays taken until the native call actually returns, including after cancellation. Cancelled callers still waiting in the queue leave without starting another thread.
+- The overlay's text reader (`recognizesBitmapSubtitleText`, AE#1114) goes through the same slot, so it never runs Vision next to the native worker.
 - Completed cues stay in the store. An embedded worker cancelled mid-batch invalidates that batch's advanced cursor (its read position), so selecting the track again collects the batch again instead of skipping unfinished cues.
 
 ## Dependencies
 
 | Package | License | Purpose |
 | --- | --- | --- |
-| [FFmpegBuild](https://github.com/superuser404notfound/FFmpegBuild) | LGPL-2.1-or-later | Slim FFmpeg 8.1 (avcodec / avformat / avutil / swresample / swscale / avfilter + zimg) for demux, HLS-fMP4 mux, AudioBridge E-AC-3 / FLAC encode, software-path dav1d decode, and sws_scale YUV → NV12 / P010. avfilter ships a trimmed filter set: zscale + tonemap + colorspace (HDR → SDR still extraction), bwdif + yadif + yadif_videotoolbox + hwupload (software and GPU deinterlacing), and the audio shaping graph (abuffer, abuffersink, aformat, aresample, pan, dialoguenhance, acompressor, alimiter; #923). The dca decoder's `x_heights` option decodes DTS:X height channels (#798). Bundles libzvbi for the DVB teletext decoder (#107). Shipped as dynamically linked frameworks, no GPL components. |
+| [FFmpegBuild](https://github.com/superuser404notfound/FFmpegBuild) | LGPL-2.1-or-later | Slim FFmpeg 9.1 (avcodec / avformat / avutil / swresample / swscale / avfilter + zimg) for demux, HLS-fMP4 mux, AudioBridge E-AC-3 / FLAC encode, software-path dav1d decode, and sws_scale YUV → NV12 / P010. avfilter ships a trimmed filter set: zscale + tonemap + colorspace (HDR → SDR still extraction), bwdif + yadif + bwdif_videotoolbox + yadif_videotoolbox + hwupload (software and GPU deinterlacing), bwdecomb_videotoolbox (the `deinterlaceDecomb` opt-in, since FFmpegBuild 4.1.0), and the audio shaping graph (abuffer, abuffersink, aformat, aresample, pan, dialoguenhance, acompressor, alimiter; #923). The dca decoder's `x_heights` option decodes DTS:X height channels (#798). Bundles libzvbi for the DVB teletext decoder (#107). Shipped as dynamically linked frameworks, no GPL components. |
 | [LibDovi](https://github.com/superuser404notfound/LibDovi) | MIT / Apache-2.0 | libdovi (the `dolby_vision` crate's C API) for live Dolby Vision Profile 7 to single-layer 8.1 RPU conversion (`dovi_convert_rpu_with_mode`, mode 2), so the Apple TV engages real DV on dual-layer UHD-BD remuxes instead of plain HDR10. The software FEL path uses the same library to read the reshaping and NLQ parameters for the Metal composer and to produce the per-frame 8.1 RPU it attaches as display metadata. The native FEL curve fold writes its polynomial mapping back with `dovi_rpu_set_polynomial_mapping`. Prebuilt xcframework, no Rust at the consumer's build time. |
 | [SMBClient](https://github.com/kishikawakatsumi/SMBClient) | MIT | Pure-Swift SMB2 client over `NWConnection`, used only by the opt-in `AetherEngineSMB` product (never linked by the core engine). NTLMv2 / guest, SMB 2.0.2 / 2.1. Replaced AMSMB2/libsmb2, which `EPERM`s on tvOS / iOS. |
 | [dav1d](https://code.videolan.org/videolan/dav1d) film grain synthesis, ported | BSD-2-Clause | `AV1FilmGrain.swift` (`AV1FilmGrainTables`) and `AV1FilmGrainShaderSource.swift` port dav1d's grain synthesis (`filmgrain_tmpl.c`, `fg_apply_tmpl.c`) to the CPU tables and the Metal pass of `GPUFrameConverter`, so the GPU route's picture matches dav1d's sample for sample. dav1d's notice is kept in both files. |

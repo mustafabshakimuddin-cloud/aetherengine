@@ -20,7 +20,6 @@ struct FelCurveSamples: Sendable {
 /// platform decoder, and the chroma residual adds nothing measurable on top of it. Nothing here evaluates
 /// the stream's mapping on a pixel.
 enum FelCurveFit {
-    static let lumaPieces = 8
     /// A piece with fewer samples gets no residual.
     static let minimumSamplesPerPiece = 30
 
@@ -104,6 +103,27 @@ enum FelCurveFit {
             p = end + 1
         }
         return out
+    }
+
+    /// How far a scene's curve has drifted at a later keyframe, in VDR codes: the extra error it leaves on
+    /// that picture's samples over a curve fitted to the picture itself. Both errors include the detail no
+    /// curve can follow, which the difference removes, so what remains is the bias the old curve adds
+    /// (the square root of the difference of the mean squared errors).
+    static func drift(of carried: FelCurve, against fresh: FelCurve, on samples: FelCurveSamples,
+                      baseBits: Int = 10, vdrBits: Int = 12) -> Double {
+        let baseMax = Double((1 << baseBits) - 1), vdrMax = Double((1 << vdrBits) - 1)
+        var carriedSquares = 0.0, freshSquares = 0.0
+        let n = min(samples.base.count, samples.residual.count)
+        guard n > 0 else { return 0 }
+        for i in 0..<n {
+            let x = Double(samples.base[i]) / baseMax
+            let r = Double(samples.residual[i])
+            let a = r - carried.value(at: x) * vdrMax
+            let b = r - fresh.value(at: x) * vdrMax
+            carriedSquares += a * a
+            freshSquares += b * b
+        }
+        return max(0, (carriedSquares - freshSquares) / Double(n)).squareRoot()
     }
 
     /// Solves the normal equations for up to `maxTerms` terms by Gaussian elimination with partial pivoting; falls back to a line

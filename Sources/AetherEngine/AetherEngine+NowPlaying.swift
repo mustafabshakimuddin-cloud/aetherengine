@@ -218,7 +218,8 @@ extension AetherEngine: SharedNowPlayingClient {
         #if os(iOS) || os(tvOS)
         // The system may have deactivated the session during the pause; AVPlayer resumed on an inactive
         // session plays nothing. Synchronous on purpose: play() must not race ahead of the activation.
-        if rendererAudioSessionActivationEnabled, state != .playing {
+        // AE#1110: an opted-in native host owns no AVKit view that would do it.
+        if rendererAudioSessionActivationEnabled || nativeAudioSessionActivationEnabled, state != .playing {
             do { try AVAudioSession.sharedInstance().setActive(true) }
             catch { EngineLog.emit("[NowPlaying] audio session reactivation failed: \(error)", category: .engine) }
         }
@@ -232,6 +233,22 @@ extension AetherEngine: SharedNowPlayingClient {
 
     func interceptRemoteCommand(_ command: NowPlayingRemoteCommand) -> Bool {
         nowPlayingCommandInterceptor?(command) ?? false
+    }
+
+    /// tvOS decides what the Siri Remote's Play/Pause button sends from whether the app plays audio,
+    /// not from the published playback state. The Atmos activator's silent stream keeps playing through
+    /// the pause grace (#848), so a press meant to resume arrives as `pause` (AE#1284).
+    var pauseCommandMeansPlay: Bool {
+        #if os(tvOS)
+        return state == .paused && (atmosOutputActivator?.isPlayingStream ?? false)
+        #else
+        return false
+        #endif
+    }
+
+    func seekFromRemoteCommand(to seconds: Double, departure: Double) async {
+        guard seconds.isFinite else { return }
+        await seek(to: seconds, origin: .remoteCommand, departure: departure)
     }
 
     func performTrackCommand(next: Bool) {

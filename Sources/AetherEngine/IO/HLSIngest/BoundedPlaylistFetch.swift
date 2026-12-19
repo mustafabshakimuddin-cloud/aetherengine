@@ -10,11 +10,20 @@ enum BoundedPlaylistFetch {
 
     /// The body and response of `request`. A non-2xx answer comes back with an empty body: every
     /// caller throws on the status alone, so its body is not worth reading.
-    static func data(for request: URLRequest, session: URLSession, limit: Int) async throws
-        -> (Data, URLResponse)
-    {
+    static func data(
+        for request: URLRequest,
+        session: URLSession,
+        limit: Int,
+        mergesIsolatedCookieJar: Bool = false
+    ) async throws -> (Data, URLResponse) {
         do {
-            return try await BoundedFetch.data(for: request, session: session, limit: limit, role: .hlsPlaylist)
+            return try await BoundedFetch.data(
+                for: request,
+                session: session,
+                limit: limit,
+                role: .hlsPlaylist,
+                mergesIsolatedCookieJar: mergesIsolatedCookieJar
+            )
         } catch let error as BoundedFetch.Exceeded {
             throw HLSIngestError.playlistInvalid(reason: "playlist exceeds \(error.limit) bytes")
         }
@@ -83,10 +92,19 @@ enum BoundedFetch {
 
     /// The body and response of `request`. A non-2xx answer comes back with an empty body, since every
     /// caller decides on the status alone. Throws `Exceeded` for a body over `limit`.
-    static func data(for request: URLRequest, session: URLSession, limit: Int, role: SourceNetworkDiagnostics.Role = .boundedBody) async throws
-        -> (Data, URLResponse)
-    {
-        let delegate = BoundedBodyDelegate(limit: limit, role: role, context: SourceNetworkDiagnostics.context(for: request))
+    static func data(
+        for request: URLRequest,
+        session: URLSession,
+        limit: Int,
+        role: SourceNetworkDiagnostics.Role = .boundedBody,
+        mergesIsolatedCookieJar: Bool = false
+    ) async throws -> (Data, URLResponse) {
+        let delegate = BoundedBodyDelegate(
+            limit: limit,
+            role: role,
+            context: SourceNetworkDiagnostics.context(for: request),
+            mergesIsolatedCookieJar: mergesIsolatedCookieJar
+        )
         defer { withExtendedLifetime(delegate) {} }
         let task = session.dataTask(with: request)
         task.delegate = delegate
@@ -110,7 +128,12 @@ enum BoundedFetch {
     }
 }
 
-private final class BoundedBodyDelegate: EngineTLS.RedirectScrubbingDelegate, URLSessionDataDelegate,
+/// The most a declared Content-Length may reserve up front (AE#1257).
+enum BoundedFetchReserve {
+    static let ceiling = 256 * 1024
+}
+
+private final class BoundedBodyDelegate: EngineTLS.TaskDelegate, URLSessionDataDelegate,
     @unchecked Sendable
 {
     enum Outcome {
@@ -126,57 +149,32 @@ private final class BoundedBodyDelegate: EngineTLS.RedirectScrubbingDelegate, UR
     }
 
     private let limit: Int
-    private let trace: SourceNetworkDiagnostics.Trace
     private var buffer = Data()
     private var response: URLResponse?
     private var verdict: Verdict?
+    private let outcomeHandoff = OneShotOutcomeHandoff<Outcome>()
 
-    /// Guards the handoff between the caller, which installs the handler, and the session's delegate
-    /// queue, which produces the outcome. Either can be first.
-    private let handoff = NSLock()
-    private var onOutcome: ((Outcome) -> Void)?
-    private var landed: Outcome?
-
-    init(limit: Int, role: SourceNetworkDiagnostics.Role, context: SourceNetworkDiagnostics.Context?) {
+    init(
+        limit: Int,
+        role: SourceNetworkDiagnostics.Role,
+        context: SourceNetworkDiagnostics.Context?,
+        mergesIsolatedCookieJar: Bool = false
+    ) {
         self.limit = limit
-        trace = .init(role: role, context: context)
-        super.init()
+        super.init(
+            mergesIsolatedCookieJar: mergesIsolatedCookieJar,
+            sourceTrace: .init(role: role, context: context)
+        )
     }
 
     func installOutcomeHandler(_ handler: @escaping (Outcome) -> Void) {
-        handoff.lock()
-        if let landed {
-            self.landed = nil
-            handoff.unlock()
-            handler(landed)
-            return
-        }
-        onOutcome = handler
-        handoff.unlock()
-    }
-
-    private func deliver(_ outcome: Outcome) {
-        handoff.lock()
-        guard let handler = onOutcome else {
-            landed = outcome
-            handoff.unlock()
-            return
-        }
-        onOutcome = nil
-        handoff.unlock()
-        handler(outcome)
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask,
-                    didReceive challenge: URLAuthenticationChallenge,
-                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
-        EngineTLS.resolve(challenge, completionHandler: completionHandler)
+        outcomeHandoff.install(handler)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         self.response = response
-        trace.response(task: dataTask, response: response)
+        sourceTrace?.response(task: dataTask, response: response)
         let status = (response as? HTTPURLResponse)?.statusCode ?? -1
         guard (200..<300).contains(status) else {
             verdict = .refused
@@ -189,7 +187,10 @@ private final class BoundedBodyDelegate: EngineTLS.RedirectScrubbingDelegate, UR
             completionHandler(.cancel)
             return
         }
-        if declared > 0 { buffer.reserveCapacity(Int(min(declared, 8 * 1024 * 1024))) }
+        // AE#1257: the declared length is the server's word, not bytes on hand. Reserving up to 8 MB
+        // from it trapped in reserveCapacity on an IPTV playlist that declared about 8 MB, so only a
+        // small head start is taken and the buffer grows with what actually arrives.
+        if declared > 0 { buffer.reserveCapacity(Int(min(declared, Int64(BoundedFetchReserve.ceiling)))) }
         completionHandler(.allow)
     }
 
@@ -206,33 +207,21 @@ private final class BoundedBodyDelegate: EngineTLS.RedirectScrubbingDelegate, UR
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         // Refusal/body limits deliberately cancel the task; do not report that as user cancellation.
-        trace.completed(task: task, error: verdict == nil ? error : nil,
-                        phase: verdict == .exceeded ? .bodyLimitExceeded : .completed)
+        sourceTrace?.completed(task: task, error: verdict == nil ? error : nil,
+                               phase: verdict == .exceeded ? .bodyLimitExceeded : .completed)
         switch verdict {
         case .refused?:
-            if let response { deliver(.refused(response)) } else { deliver(.failed(URLError(.badServerResponse))) }
+            if let response { outcomeHandoff.deliver(.refused(response)) } else { outcomeHandoff.deliver(.failed(URLError(.badServerResponse))) }
         case .exceeded?:
-            deliver(.exceeded)
+            outcomeHandoff.deliver(.exceeded)
         case nil:
             if let error {
-                deliver(.failed(error))
+                outcomeHandoff.deliver(.failed(error))
             } else if let response {
-                deliver(.body(buffer, response))
+                outcomeHandoff.deliver(.body(buffer, response))
             } else {
-                deliver(.failed(URLError(.badServerResponse)))
+                outcomeHandoff.deliver(.failed(URLError(.badServerResponse)))
             }
         }
-    }
-
-    override func urlSession(_ session: URLSession, task: URLSessionTask,
-                             willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
-                             completionHandler: @escaping (URLRequest?) -> Void) {
-        trace.redirect(task: task, response: response, request: request)
-        super.urlSession(session, task: task, willPerformHTTPRedirection: response,
-                         newRequest: request, completionHandler: completionHandler)
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
-        trace.metrics(task: task, metrics: metrics)
     }
 }

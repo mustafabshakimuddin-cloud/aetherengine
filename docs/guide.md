@@ -39,7 +39,7 @@ Three rules to start with:
 
 - **One engine per app.** Create it once and reuse it for every title.
 - **No built-in UI.** There is no `AVPlayerViewController` and there are no controls. You build the transport bar and the menus, and you read the engine's published properties for state.
-- **No `play()` after a load.** Playback starts by itself. Call `play()` yourself only after a load with `autoplay: false`.
+- **No `play()` after a load.** Playback starts by itself. Call `play()` yourself only after a load with `autoplay: false`. A `play()` while the load is still running does no harm. The engine holds it until the load returns (see [api.md › Transport](api.md#transport)).
 
 ### The two paths
 
@@ -93,6 +93,7 @@ All of these are Combine `@Published` properties on the engine. Subscribe to the
 | `$state` | `.idle`, `.loading`, `.playing`, `.paused`, `.seeking`, `.ended`, `.error(String)` |
 | `$errorInfo` | `PlaybackErrorInfo?`, the machine-readable half of `.error` |
 | `$playbackPhase` | One status for a spinner: `.idle`, `.loading`, `.playing`, `.paused`, `.seeking`, `.rebuffering`, `.stalled(reconnecting:)`, `.ended`, `.error` |
+| `$rebufferProgress` | How far a `.rebuffering` phase is from resuming: buffered seconds, the target and a 0 to 1 `fraction` where the engine owns the resume |
 | `$duration` | Length of the media |
 | `$videoFormat` | `.sdr`, `.hdr10`, `.hdr10Plus`, `.dolbyVision`, `.hlg` |
 | `$isSeeking`, `$seekTarget`, `seekEvents` | Seek progress (see below) |
@@ -123,6 +124,8 @@ The reason: on the native paths the message is `AVPlayerItem.error.localizedDesc
 
 `playbackPhase` combines state, `isBuffering`, `isSeeking` and source reconnects into one value. Use it for your spinner instead of stitching the raw signals together or matching `EngineLog` text.
 
+During `.rebuffering`, `rebufferProgress.fraction` can drive a real progress bar. On the software path it is always there. On the AVPlayer paths AVPlayer decides when to resume, so a live session gets a fraction only when you load it with `liveRebufferResumeSeconds`, which hands that decision to the engine. Without a fraction, show a spinner. Details in [API › Rebuffer progress](api.md#rebuffer-progress).
+
 ### Seeking
 
 `$isSeeking` stays true until a seek has really landed. That covers seeks from your code, native scrubs, and seeks stored before the session could take them.
@@ -138,6 +141,8 @@ Use `seekEvents` (`AnyPublisher<SeekEvent, Never>`) wherever the end of a seek m
 - `.rejected`
 
 `$isSeeking` alone cannot tell you whether a seek landed, gave up or was replaced. And on a stalled source, a seek that gave up can still land minutes later.
+
+Each event also says who asked (`origin`) and where the playhead stood when it was asked (`departure`). A skip from Control Center or the iPhone Remote that the engine handled has origin `.remoteCommand`, so you can react to every skip back without intercepting commands. See [Seek events](api.md#seek-events).
 
 ### videoRoute
 
@@ -259,6 +264,26 @@ Styled subtitles arrive as `.richText`. Each run carries colour, bold, italic, u
 
 Cues are stamped in raw source PTS. Draw your overlay against `player.sourceTime` ([formats.md › Subtitles](formats.md#subtitles)).
 
+### Picture subtitles in your caption style
+
+PGS, DVB and DVD subtitles are pictures, so they keep the disc's look. To draw them in the viewer's caption style instead, load with `recognizesBitmapSubtitleText`:
+
+```swift
+var options = LoadOptions()
+options.recognizesBitmapSubtitleText = true
+
+if case .image(let image) = cue.body {
+    if let read = image.recognizedText, let text = read.text,
+       read.lines.allSatisfy({ $0.confidence >= 0.5 }) {
+        drawStyled(text)
+    } else {
+        draw(image)   // not read yet, nothing readable, or not sure enough
+    }
+}
+```
+
+The engine reads each picture on-device and republishes the cue with the text, usually well before it is due. Details: [formats.md › Bitmap cues as text](formats.md#bitmap-cues-as-text-ae1114).
+
 ### External subtitle files
 
 ```swift
@@ -296,7 +321,7 @@ player.systemCaptionRequest   // PassthroughSubject<SystemCaptionRequest, Never>
 
 iOS 26 can turn captions on by itself: Settings > Accessibility > Subtitles & Captioning > Automatic Subtitles (when muted, on skip back, on a language mismatch). These settings have no read API, so the system's selection is the only sign of the request.
 
-The engine deselects that selection, because a rendition drawn in fullscreen puts a caption box over your own subtitles. It forwards the request to this subject instead. If you want the behaviour, pick your own matching track.
+The engine deselects that selection, because a rendition drawn in fullscreen puts a caption box over your own subtitles. It forwards the request to this subject instead. If you want the behaviour, pick your own matching track: `trackID` names it directly, `language` is the fallback when that is nil.
 
 ### A second subtitle track at the same time
 
@@ -314,9 +339,10 @@ For bilingual viewing and language learning.
 
 ```swift
 // DVD-Video / Blu-ray ISO, local or remote, or a BDMV / VIDEO_TS folder (empty for other sources)
-player.$discTitles             // [TitleInfo]: id, name, durationSeconds, chapterCount, playlist (Blu-ray .mpls), titleSet (DVD VTS) (longest first, id 0 is the main feature)
+player.$discTitles             // [TitleInfo]: id, name, durationSeconds, chapterCount, playlist (Blu-ray .mpls), titleSet (DVD VTS), clips + streams (Blu-ray) (longest first, id 0 is the main feature)
 player.$selectedDiscTitle      // TitleInfo?
 player.selectTitle(id: titleID)       // switch title (rebuilds from the new title's start)
+player.selectTitle(playlist: "00800.mpls")   // the same, by the Blu-ray playlist a host stored
 player.$discChapters           // [ChapterInfo] for the selected title
 player.selectChapter(id: chapterID)   // seek to a chapter (disc chapters only)
 
@@ -327,6 +353,18 @@ player.$mediaChapters          // [ChapterInfo]; startSeconds are seek(to:) valu
 - **A ripped disc folder** plays through `MediaSource.custom` with a `DiscDirectoryReader`, which lists the folder's files and opens one on request. `HTTPDiscDirectoryReader` is the ready-made one for files on a web server.
 - **A remote ISO** plays from its URL, on a server that honours `Range` requests.
 - **To come back to the same title later**, store `TitleInfo.playlist` (Blu-ray) or `titleSet` (DVD), not `id`. The `id` is only the title's place in the current scan.
+- **To open a stored Blu-ray title**, pass the name as `load(..., discPlaylist:)`. No probe is needed first, and `discTitles` still lists the whole disc.
+- **To know a Blu-ray title list is complete**, read `discPlaylistInventory` (on the session and on `SourceProbe`). It names every playlist that is not a title and why (too short, a repeated-clip decoy, unreadable, unparsable, too large, not scanned), and `isComplete` says the scan reached every `.mpls`. So a playlist missing from `discTitles` on a complete scan was left out by rule, not lost (AE#1255).
+- **To read a disc before playing it**, call `AetherEngine.probe(..., discTitleID:)` once per title. The answer has that title's tracks and `discChapters`.
+- **Every Blu-ray title lists its PlayItems and STN streams** in `TitleInfo.clips` and `streams`, read from the playlist without opening a clip. A "play all" playlist shows up as the other titles' clips in a row, and two playlists whose clips match in `clipID`, `inTicks` and `outTicks` are the same title.
+
+```swift
+let probe = try AetherEngine.probe(url: isoURL)
+for title in probe.discTitles {
+    let detail = try AetherEngine.probe(url: isoURL, discTitleID: title.id)
+    print(title.playlist ?? "-", title.clips.map(\.clipID), detail.audioTracks.map(\.language), detail.discChapters.count)
+}
+```
 
 Details in [formats.md › Blu-ray folders](formats.md#blu-ray-folders) and [Remote disc images](formats.md#remote-disc-images-ae860).
 
@@ -395,6 +433,7 @@ An assertion only ever adds a capability, so neither flag can hide one the syste
 - What it does: it serves a Profile 8.1 (or converted Profile 7) source as Profile 5. AVPlayer then composes the Dolby Vision picture itself, instead of handing the TV only the HDR10 base layer ([#455](https://github.com/superuser404notfound/AetherEngine/issues/455)).
 - The risk: a tvOS build that reads the base layer's colours from the profile field would show a green / violet cast.
 - Asserting `panelPresentsDolbyVision` turns it off.
+- A file that also carries HDR10+ loses that HDR10+ on this route. On an HDR10+ TV, also set `preferHDR10PlusOverForcedDolbyVision`, and such a file keeps its HDR10+ (Sodalite#245).
 
 Details in [api.md › forceDolbyVisionOnNonDVDisplay](api.md#forcedolbyvisiononnondvdisplay).
 
@@ -410,7 +449,9 @@ Audio-only sessions and hosts that turned the engine's criteria off clear leftov
 
 **If your app plays no audio of its own, set `engine.deactivatesAudioSessionOnStop = true`.**
 
-The background: the engine sets the audio session category at the first load, but never activates the session on the native path. AVKit activates it for each playback, and that is what lets tvOS negotiate the HDMI audio route ([#24](https://github.com/superuser404notfound/AetherEngine/issues/24)). So by default the engine never releases it either.
+The background: the engine sets the audio session category at the first load, but by default never activates the session on the native path. AVKit activates it for each playback, and that is what lets tvOS negotiate the HDMI audio route ([#24](https://github.com/superuser404notfound/AetherEngine/issues/24)). So by default the engine never releases it either.
+
+**If you show the native path through `AetherPlayerSurface` (the bare player layer), set `engine.nativeAudioSessionActivationEnabled = true`.** Without an `AVPlayerViewController` nobody activates the session at `play()`, and your app has no good moment of its own. Before `load()` is too early, the TV has not switched modes yet. With the flag on, the engine activates after that switch and right before `play()`, the same point the software path uses. Details in [the API reference](api.md#native-activation-for-hosts-on-the-bare-player-layer-ae1110).
 
 On a route that passes E-AC-3 / Atmos through to a receiver, the receiver can then keep looping the last MAT frame (the packet format Atmos travels in over HDMI) after the player is gone.
 
@@ -495,7 +536,7 @@ What `.fastZap` changes:
 
 - **Shorter segments.** Live segments are cut at every keyframe after 0.5 s instead of the standard ~4 s. The served `TARGETDURATION` drops to 1.5 x the source GOP length: 1 s GOPs serve 2, and so do segments up to 1.666 s. The headroom covers a broadcast's irregular GOPs (#670).
 - **Smaller holdback.** The live-edge holdback (`HOLD-BACK` = 3 x `TARGETDURATION`, the RFC 8216bis minimum, #189) shrinks with it.
-- **A bounded start.** The first manifest still prefers the full holdback. After two finished segments, a source that delivers strictly in real time gets one grace period of one observed segment, clamped to 0.5...2.0 s. After that, a shallow first window may be served so startup stays bounded. This can cause one early `-16832` error or a short rebuffer.
+- **A bounded start.** The first manifest goes out once the window holds the full holdback or two finished segments, whichever comes first. A shallow first window is normal, and on a source that delivers strictly in real time it can cause one early `-16832` warning or a short rebuffer. `liveStartupGraceSeconds` adds a wait for a deeper window if a host prefers that.
 - **Less patience.** A smaller `TARGETDURATION` also makes AVPlayer less patient with an unchanged playlist, and keeps a smaller buffer at the live edge. Origins that stall or deliver in bursts mid-stream rebuffer more easily.
 
 ### The retune request: `liveSourceReset`
@@ -511,6 +552,8 @@ It fires when the engine cannot revive the session itself and only a new URL can
 
 In each case the engine stops production first. A dead provider then no longer advertises blocking reloads behind your back.
 
+**How a respawn is recognised.** The source's timestamps rewind to where the stream began, shortly after the reader reconnected without being asked to. Such a reconnect follows a connection that broke with an error, stalled, or was cut by the reader's own watchdog. A connection the source closes cleanly after real data does not count.
+
 **If you do not subscribe,** a channel can stop while the engine still reports a session. From the outside that looks exactly like a slow channel.
 
 How to answer it:
@@ -523,6 +566,8 @@ How to answer it:
 **A host with a fixed URL** (an IPTV channel) answers by loading the same URL again. That is cheap, and it is not a no-op.
 
 The engine remembers one expensive finding per URL: a master playlist that advertises HEVC while delivering MPEG-TS (the #168 carriage verdict). It is remembered per exact absolute URL for six hours, 32 entries. So the retune goes straight onto the live ingest and skips the doomed native attempt and its watchdog wait.
+
+The verdict is kept only once the ingest actually opened (AE#1221). When the reroute opens a stream the ingest cannot play, the load ends in `.error` as before, and the engine remembers the opposite for 30 minutes: your next load of that URL stays native and the watchdog stays off. A network failure on the reroute is not remembered either way. Before, a failed reroute was remembered as a verdict, and every retune of the channel failed the same way within half a second.
 
 A URL with a token that rotates per session misses that memory and pays the one-time discovery again on every retune. Keep that in mind if you measure a first-frame budget against the retune.
 
@@ -560,6 +605,7 @@ That is the point of it. IPTV plans often allow only 1 to 3 simultaneous connect
 - It copies the source packets unchanged, taken before any audio conversion. A TrueHD or DTS channel records its original audio while playback uses the converted version.
 - A file cut short by a crash still plays up to the cut.
 - Recording follows the source, not the playhead. Pausing or scrubbing back inside the DVR window does not interrupt it.
+- `startRecording(to:from:)` starts the file behind the edge, for a viewer who rewound and then pressed Record. It needs `LoadOptions.recordingLookbackSeconds`, which keeps that much of the source on disk. A `from` older than that throws `.lookbackUnavailable` with the earliest point still held.
 - A `liveSourceReset` ends it cleanly, instead of writing past a seam the codecs may not survive.
 - It cannot record on `nativeRemoteHLS` (`.remoteBypass`). There AVFoundation holds the connection and the engine never sees a byte. `startRecording` throws `.unsupportedRoute` there instead of writing an empty file.
 
@@ -569,11 +615,11 @@ Full contract in [api.md › Recording a live stream](api.md#recording-a-live-st
 
 `HLSLiveIngestReader` (the "live ingest") reads a live HLS stream straight from its source, with no media server in between. It covers:
 
-- MPEG-TS, with demuxed-audio and packed-audio renditions (audio delivered separately from the video),
+- MPEG-TS and fMP4 / CMAF (`EXT-X-MAP`), with demuxed-audio and packed-audio renditions (audio delivered separately from the video),
 - in-line AES-128 clear-key decryption,
 - SSAI ad pods (ads the server stitches into the stream), played directly: versioned init segments, audio re-anchoring, a no-cut watchdog.
 
-Unsupported encryption and fMP4 playlists throw a typed `HLSIngestError`, so your app can fall back. Details in [formats.md › Live ingest](formats.md#live-ingest-aes-128-ssai).
+Unsupported encryption throws a typed `HLSIngestError`, so your app can fall back. Pass `formatHint: "mpegts"` for any channel: an fMP4 one is opened with the `mp4` demuxer all the same, because the reader reports its own carriage. Details in [formats.md › Live ingest](formats.md#live-ingest-aes-128-ssai).
 
 **Subtitle renditions.** If a channel's master playlist declares an `EXT-X-MEDIA:TYPE=SUBTITLES` group, those subtitles show up as ordinary entries in `subtitleTracks`.
 
@@ -595,10 +641,13 @@ For most remote HLS you do not choose the route; the engine does. This table sho
 | A live remote `m3u8` on the default (loopback) path | Rerouted onto the live ingest (#363) |
 | A non-live remote `m3u8` on the default (loopback) path | Rerouted onto the AVPlayer bypass (#154) |
 | A finished MPEG-TS playlist AVPlayer refuses, or one loaded with `preferredDecodePath: .software` | Played on the software host from the seekable TS ingest, seeks included (AE#990) |
+| The same for a recording still being written (`#EXT-X-PLAYLIST-TYPE:EVENT`, no `EXT-X-ENDLIST` yet), loaded with `isLive: false` | The same route; `duration` grows until `EXT-X-ENDLIST` (AE#1249) |
 
 **`nativeRemoteHLS`.** Pair it with `isLive: true`. On this path `LoadOptions.httpHeaders` go into the `AVURLAsset`, so origins that require per-stream `Referer`, `User-Agent` or `Authorization` headers (common for IPTV) work too.
 
 `LoadOptions.nativeRemoteHLSIngestFallback = false` turns off two of these recoveries: the HEVC-in-MPEG-TS reroute (#168) and the hand-over of a refused bypass (#363).
+
+A bypass session that shows nothing at all for 45 s (no readiness, no failure, no reroute) ends with `.noPlayableTrackWithinBudget` (#334). For a server transcode that is slow to start, `LoadOptions.nativeRemoteHLSReadinessBudgetSeconds` gives it longer (AE#1123). It never goes below 45 s.
 
 How each reroute works is in [formats.md › Remote HLS](formats.md#remote-hls). Sidecar subtitles on the bypass become renditions there too: [formats.md › Renditions on the nativeRemoteHLS bypass](formats.md#renditions-on-the-nativeremotehls-bypass-316).
 
@@ -749,12 +798,15 @@ player.$softwarePiPSource
     .store(in: &cancellables)
 
 // Both routes: report the window's state from the controller's delegate
-player.pictureInPictureActive = true    // in willStart; false in didStop
+player.pictureInPictureActive = true    // in willStart
+player.pictureInPictureActive = false   // in didStop (macOS: willStop), and in failedToStart
 ```
 
 Which one applies depends on `$videoRoute`. `nativePlayerLayer` is nil on the software route, and `softwarePiPSource` is nil everywhere else. So the nil check is also the right test for showing a PiP button. A host on `AVPlayerViewController` gets PiP from AVKit on the native route and needs neither.
 
 - **Set `pictureInPictureActive`.** It keeps the pipeline alive in the background. On the software route it also turns on the frame compositor that draws subtitles into the window.
+- **Clear it on a failed start too.** AVKit can call `failedToStartPictureInPictureWithError` after `willStart`. Left at true, the software layer keeps its PiP shape and the compositor stays on.
+- **macOS: clear it in `willStop`, not `didStop`.** Clearing it gives the software layer back its full-view size. If that happens while the system tears the PiP window down, Apple's `PIPAgent` process crashes (AE#1201). iOS showed no difference between the two callbacks.
 - **Rebuild on every change of `softwarePiPSource`.** Each software load builds a new display layer, so any load ends PiP on that route and the old controller points at nothing. When the source becomes nil, the engine stops the controller it made and resets `pictureInPictureActive`.
 - **tvOS:** AVKit accepts the software route's source but does not show sample-buffer content. In practice software PiP works on iOS and macOS only.
 - **Subtitles in the window** come from native renditions (`prepareNativeSubtitles`) on the native route, and from the frame compositor on the software route. Never from your overlay.
@@ -797,6 +849,8 @@ player.setNativeVideoFrameTimeObserver { frame in
 }
 ```
 
+**A stream that starts mid-item.** When a server restarts a remux at a resume point and numbers it from zero, pass the item second it starts at as [`timelineOrigin`](api.md#timelineorigin) with `nativeRemoteHLS`. The engine then reports item time throughout, and sidecar cues line up without any mapping. Subscribe to `timelineGapSeek` and reopen the stream at its target: that is a seek, from your UI or from Control Center, before the point the stream starts.
+
 **On the native path there are two timelines ("axes"), and you have to convert between them.**
 
 - Cue times, chapters and `sourceTime` are on the **source** axis (the file's own timestamps).
@@ -808,6 +862,21 @@ The frame observer is called once per packaged video frame, with both axes at on
 
 - It runs on the producer's pump thread, in **decode** order. With B-frames, `source` is therefore not monotonic: sort before using it as a list of frame boundaries.
 - `epoch` rises strictly and process-wide. A restart and a `load()` both continue the sequence. So "a higher epoch retires my older entries" separates one item's frames from the next.
+
+### Per-frame HDR metadata
+
+`setVideoPacketMetadataObserver` hands you each video packet's Dolby Vision RPU and HDR10+ payload, for an info panel or an analysis tool. You no longer need to open and demux the file a second time.
+
+```swift
+player.setVideoPacketMetadataObserver { packet in
+    packet.sourceSeconds; packet.isKeyframe; packet.doviRPU; packet.hdr10Plus; packet.epoch
+}
+```
+
+- You get the metadata as the file carries it. A Profile 7 RPU stays Profile 7, even though the engine plays it as 8.1, and a frame without an RPU reads nil.
+- Like the frame observer, it runs on the pump thread in decode order, and a seek reports a range again under a newer `epoch`. Key your table by `sourceSeconds` and keep the newest epoch.
+- Native path only, H.264 and HEVC only. An AV1 source reports nil in both fields.
+- When you install it mid-session under the FEL curve fold, the few packets the fold already buffered are not reported.
 
 ### Software path
 
@@ -839,19 +908,25 @@ Everything here is off (or keeps its old behaviour) until you set it. The option
 ```swift
 LoadOptions(upscalesLowResolutionVideo: true)                        // SDR below 1080p, to the display's size
 LoadOptions(upscalesLowResolutionVideo: true, upscaleScaler: .lineArt) // animation only, also takes 1080p and 10-bit SDR
+LoadOptions(upscalesFullHDVideo: true)                               // SDR 1080p, Lanczos-3 to the display's size
+LoadOptions(upscalesFullHDVideo: true, ewaLanczos: EWALanczosSettings()) // the same, with libplacebo's ewa_lanczos
 player.$activeUpscale   // UpscaleStatus?: what the stage is doing, nil while none runs
 ```
 
-SDR video below 1080p is scaled up to the display's native size, with VideoToolbox super resolution and MetalFX (#846).
+SDR video below 1080p is scaled up to the display's native size (#846). SD (DVD, SD broadcast) runs VideoToolbox super resolution, which cleans up its compression damage, then Lanczos-3 to the display. Without super resolution on the device it runs Lanczos-3 alone. 720p runs Lanczos-3, or EWA Lanczos with `ewaLanczos`, which scored far higher there at a tenth of the cost (AE#1229).
 
 `.lineArt` runs a network made for drawn content instead (AE#1039). Set it per title, from the genre or a per-show switch: on live action it looks wrong.
+
+`upscalesFullHDVideo` covers 1080p, which an Apple TV otherwise scales to a 4K display bilinearly. It runs Lanczos-3, which is cheap and keeps visibly more detail. It is a separate switch because it puts most of a library on the software path.
+
+`ewaLanczos` runs libplacebo's EWA Lanczos filters in its place, for a host that offers mpv's scalers by name. It treats every edge direction the same, with about half the jaggies on diagonals, and scores slightly lower than Lanczos-3 on VMAF. It runs where the ratio repeats (1080p and 720p to 4K); SD and other ratios keep Lanczos-3, and an overrun falls back to it.
 
 - **It moves the title onto the software path,** so that path's rules apply: PiP through `softwarePiPSource`, no native subtitle renditions.
 - **Some titles keep their usual route:** HDR, Dolby Vision, a display no larger than the source, and any AirPlay route. The load logs one `[Upscale]` line saying why.
 - **It never stops playback.** A stage that falls behind degrades, then switches itself off. `$activeUpscale` then carries `degraded` or `disabledReason`.
-- **A failing VideoToolbox pass is dropped, not the stage.** Some devices (an A12 Apple TV on tvOS 27.2) report VideoToolbox super resolution and then refuse every frame. MetalFX alone then scales to the same size, and `$activeUpscale` shows `degraded` with `mlScale` nil.
+- **A failing VideoToolbox pass is dropped, not the stage.** Some devices (an A12 Apple TV on tvOS 27.2) report VideoToolbox super resolution and then refuse every frame. Lanczos-3 alone then scales to the same size, and `$activeUpscale` shows `degraded` with `mlScale` nil.
 
-Details in [api.md › upscalesLowResolutionVideo](api.md#upscaleslowresolutionvideo) and [upscaleScaler](api.md#upscalescaler).
+Details in [api.md › upscalesLowResolutionVideo](api.md#upscaleslowresolutionvideo), [upscalesFullHDVideo](api.md#upscalesfullhdvideo), [ewaLanczos](api.md#ewalanczos) and [upscaleScaler](api.md#upscalescaler).
 
 ### Tone mapping HDR10 to the display's peak
 
@@ -896,7 +971,7 @@ player.setAudioShaping(AudioShaping(loudnessTargetLUFS: -23))   // raise quiet f
 
 **This lifts quietly mastered films to a target loudness.** The film is measured as it plays (BS.1770 / EBU R128) and raised by the difference, at most 18 dB. It is never lowered (AE#1036). The target is clamped to -36 to -12 LUFS.
 
-- **Any active shaping needs PCM** (decoded audio). A stream-copied track, Atmos and every lossless bitstream included, is decoded while shaping is on, so Atmos leaves as a plain channel bed. On a setup with a receiver, offer it as a choice, not as a default.
+- **Any active shaping needs PCM** (decoded audio). A stream-copied track is decoded while shaping is on. With `objectAudioRendering` on and no channel cap, Atmos (TrueHD, DTS:X, E-AC-3 JOC) is rendered into its speaker bed and shaped there, heights included; otherwise it leaves as a plain channel bed. On a setup with a receiver, offer it as a choice, not as a default.
 - **Every change is a reload** that keeps the session. `$audioShapingState` says whether shaping applies; on `.remoteBypass` it reads `.unavailable`.
 - The same `AudioShaping` also carries the channel cap, the dialogue lift and night mode.
 
@@ -926,7 +1001,7 @@ player.setAudioShaping(AudioShaping(maxChannels: 2, lfeMixDB: 0))   // fold 5.1/
 **A stereo downmix drops the LFE by default.** On a 2.1 system behind a stereo link (TV to a stereo streamer or DAC with a subwoofer) that leaves the sub quiet in exactly the scenes a film puts its weight into. `lfeMixDB` mixes the LFE into left and right instead, 3 dB below the value on each side (AE#1044).
 
 - It needs the cap. Without `maxChannels` nothing is folded, and the value alone does not count as active shaping.
-- It costs what any active shaping costs: the track is decoded to PCM, so Atmos leaves as its channel bed. Offer it as an off-by-default switch.
+- It costs what any active shaping costs: the track is decoded to PCM, and with a cap Atmos leaves as its channel bed. Offer it as an off-by-default switch.
 
 Details in [formats.md › Audio shaping](formats.md#audio-shaping).
 
@@ -934,14 +1009,17 @@ Details in [formats.md › Audio shaping](formats.md#audio-shaping).
 
 | Option | What it gives you | Default |
 | --- | --- | --- |
-| `skipsContainerAttachments` | Opens a Matroska file without reading its attached fonts, tens of MB on anime releases (AE#956). Leave it off if you render ASS with those fonts | false |
-| `audioBridgeMode` | `.lossless` sends FLAC up to 7.1 for a sink that takes multichannel PCM, instead of E-AC-3 | `.surroundCompat` |
+| `skipsContainerAttachments` | Never reads a Matroska file's attached fonts, tens of MB on anime releases (AE#956). Leave it off if you render ASS with those fonts | false |
+| `readsContainerAttachmentsAtOpen` | Reads those fonts before the first frame, as before AE#1129. By default they arrive after it, so observe `$fontAttachments` | false |
+| `audioBridgeMode` | `.lossless` sends FLAC up to 7.1 (PCM for a layout FLAC cannot label) for a sink that takes multichannel PCM, instead of E-AC-3 | `.surroundCompat` |
 | `objectAudioRendering` | Keeps the heights of TrueHD Atmos and DTS:X. Needs the package traits ([installation.md](installation.md#optional-components)) | `.off` |
 | `rendersDTSXObjectAudio` | `false` keeps DTS:X on the channel bridge while TrueHD Atmos still renders | true |
 | `audioDelaySeconds` | Starts the session with a lip-sync offset; `setAudioDelay(_:)` changes it later | 0 |
 | `liveDVRByteBudget` | Lifts the software live DVR ring past 2 GiB, for hours of rewind | nil |
 | `foldsDolbyVisionFEL` | Turns the FEL curve fold off for one load, with the `DolbyVisionFelCurves` trait ([dolby-vision-fel.md](dolby-vision-fel.md#7-curve-fold-on-the-native-route)) | true |
 | `$sourceVideoScan` | Read-only: progressive or interlaced, so a panel can say 1080i instead of guessing 1080p (AE#983) | |
+| `$sourceVideoStereoLayout` | Read-only: the 3D layout the source declares (side by side, over-under, MV-HEVC), so a host need not guess it from the file name | |
+| `$sourceVideoProjection` | Read-only: the projection the source declares (360°, 180°, a cube map, a fisheye, flat), so a host that maps it onto a sphere need not guess it from the file name | |
 
 Every option with its contract: [api.md › LoadOptions](api.md#loadoptions).
 

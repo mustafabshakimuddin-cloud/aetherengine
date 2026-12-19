@@ -1,6 +1,6 @@
 // Apple TV (AppleTV18,1, tvOS 27.2.1) restarts on hardware-decoded HEVC coded 3840x2176 and cropped to
-// 2160 by a conformance window. The native tvOS remux clears that window and crops with a clap box
-// instead; everything else passes.
+// 2160 by a conformance window. On that generation the native tvOS remux clears the window and crops
+// with a clap box instead; everything else passes. Older models keep the window (AE#1094).
 //
 // The SPS bytes are from the recording that reproduced the restart. `cropFree` is what FFmpeg's
 // hevc_metadata filter writes for the same SPS with crop_bottom=0, which played on the device.
@@ -47,6 +47,19 @@ struct HEVCConformanceCropTests {
     func rewritesSPS() {
         #expect(HEVCConformanceCrop.removingUHDPaddingCrop(fromSPS: cropped) == cropFree)
         #expect(HEVCConformanceCrop.removingUHDPaddingCrop(fromSPS: cropFree) == nil)
+    }
+
+    @Test("AE#1094: only the restarting Apple TV generation and later ones clear the window")
+    func modelGate() {
+        #expect(HEVCConformanceCrop.modelNeedsCropFreeSPS("AppleTV18,1"))
+        #expect(HEVCConformanceCrop.modelNeedsCropFreeSPS("AppleTV19,2"))
+        // Plays the window, and the clap would squeeze PQ HDR instead of cropping it.
+        #expect(!HEVCConformanceCrop.modelNeedsCropFreeSPS("AppleTV14,1"))
+        #expect(!HEVCConformanceCrop.modelNeedsCropFreeSPS("AppleTV11,1"))
+        #expect(!HEVCConformanceCrop.modelNeedsCropFreeSPS("AppleTV6,2"))
+        #expect(!HEVCConformanceCrop.modelNeedsCropFreeSPS("arm64"))
+        #expect(!HEVCConformanceCrop.modelNeedsCropFreeSPS("iPhone19,7"))
+        #expect(!HEVCConformanceCrop.modelNeedsCropFreeSPS("AppleTV"))
     }
 
     @Test("Other geometries, other NAL types and damaged headers pass untouched")
@@ -244,5 +257,121 @@ struct HEVCConformanceCropTests {
         defer { trackedPacketFree(&written) }
         let writtenBytes = Array(UnsafeBufferPointer(start: written!.pointee.data, count: Int(written!.pointee.size)))
         #expect(writtenBytes == lengthPrefixed([cropFree, idr]))
+    }
+
+    // A 2.40:1 film stored as 3840x2160 with a clap of 3840x1600 (a Disney+ DV Profile 20 rip) played
+    // squeezed vertically on an iPad Pro: for HDR AVFoundation scales the coded lines into the clap.
+    private func initSegment(transfer: AVColorTransferCharacteristic, dolbyVision: Bool = false,
+                             doviConfig: MP4SegmentMuxer.DoviConfigPolicy = .keep, cropLines: Int = 280,
+                             declaredPictureArea: CGRect? = nil) throws -> Data {
+        var source: UnsafeMutablePointer<AVCodecParameters>? = try codecpar(extradata: hvcC(vps: realVPS, sps: uncropped2160, pps: realPPS))
+        defer { avcodec_parameters_free(&source) }
+        source!.pointee.color_trc = transfer
+        if cropLines > 0 {
+        let crop = try #require(av_packet_side_data_new(&source!.pointee.coded_side_data, &source!.pointee.nb_coded_side_data,
+                                                         AV_PKT_DATA_FRAME_CROPPING, 16, 0))
+        memset(crop.pointee.data, 0, 16)
+        crop.pointee.data[0] = UInt8(cropLines & 0xFF); crop.pointee.data[1] = UInt8(cropLines >> 8)
+        crop.pointee.data[4] = UInt8(cropLines & 0xFF); crop.pointee.data[5] = UInt8(cropLines >> 8)
+        }
+        if dolbyVision {
+            let dovi = try #require(av_dovi_alloc(nil))
+            dovi.pointee.dv_version_major = 1
+            dovi.pointee.dv_profile = 5
+            dovi.pointee.dv_level = 6
+            dovi.pointee.rpu_present_flag = 1
+            dovi.pointee.bl_present_flag = 1
+            let item = try #require(av_packet_side_data_new(&source!.pointee.coded_side_data, &source!.pointee.nb_coded_side_data,
+                                                            AV_PKT_DATA_DOVI_CONF, MemoryLayout<AVDOVIDecoderConfigurationRecord>.size, 0))
+            memcpy(item.pointee.data, dovi, MemoryLayout<AVDOVIDecoderConfigurationRecord>.size)
+            av_free(dovi)
+        }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("hdr-clap-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let initial = InitBytes()
+        let muxer = try MP4SegmentMuxer(initialSegmentIndex: 0, sessionDir: directory,
+            video: .init(codecpar: UnsafePointer(source!), timeBase: AVRational(num: 1, den: 90_000),
+                         codecTagOverride: dolbyVision && doviConfig != .strip ? "dvh1" : "hvc1", doviConfig: doviConfig,
+                         nalFramingLatch: NALFramingLatch(confirmed: true),
+                         clearsUHDPaddingCrop: false, declaredPictureArea: declaredPictureArea),
+            audio: nil, onInitCaptured: { initial.set($0) })
+        let sample = [uncropped2160, idr].flatMap { [0, 0, UInt8($0.count >> 8), UInt8($0.count & 0xFF)] + $0 }
+        var packet: UnsafeMutablePointer<AVPacket>? = try #require(trackedPacketAlloc())
+        defer { trackedPacketFree(&packet) }
+        #expect(av_new_packet(packet!, Int32(sample.count)) >= 0)
+        sample.withUnsafeBytes { _ = memcpy(packet!.pointee.data!, $0.baseAddress!, $0.count) }
+        packet!.pointee.pts = 0; packet!.pointee.dts = 0; packet!.pointee.duration = 1800
+        packet!.pointee.flags = AV_PKT_FLAG_KEY
+        packet!.pointee.stream_index = muxer.videoOutputStreamIndex
+        #expect(muxer.writePacket(packet!).rc >= 0)
+        guard case .completed = muxer.cutFragmentForNextSegment(1) else {
+            Issue.record("No fragment was written")
+            return Data()
+        }
+        return initial.get()
+    }
+
+    private func clapWords(_ segment: Data) -> [Int32]? {
+        guard let at = segment.range(of: Data("clap".utf8)) else { return nil }
+        return (0..<8).map { index in
+            segment[at.upperBound + index * 4 ..< at.upperBound + index * 4 + 4].reduce(Int32(0)) { $0 << 8 | Int32($1) }
+        }
+    }
+
+    @Test("SDR keeps the source clap of 3840x1600")
+    func sdrKeepsSourceClap() throws {
+        let segment = try initSegment(transfer: AVCOL_TRC_BT709)
+        #expect(clapWords(segment) == [3840, 1, 1600, 1, 0, 1, 0, 1])
+    }
+
+    @Test("PQ, HLG and Dolby Vision leave the source clap out of the init segment",
+          arguments: [(AVCOL_TRC_SMPTE2084, false), (AVCOL_TRC_ARIB_STD_B67, false), (AVCOL_TRC_UNSPECIFIED, true)])
+    func hdrDropsSourceClap(transfer: AVColorTransferCharacteristic, dolbyVision: Bool) throws {
+        let segment = try initSegment(transfer: transfer, dolbyVision: dolbyVision)
+        #expect(!segment.isEmpty)
+        #expect(clapWords(segment) == nil)
+    }
+
+    @Test("A Dolby Vision source served without its record still loses the clap")
+    func strippedDolbyVisionDropsSourceClap() throws {
+        let segment = try initSegment(transfer: AVCOL_TRC_UNSPECIFIED, dolbyVision: true, doviConfig: .strip)
+        #expect(!segment.isEmpty)
+        #expect(clapWords(segment) == nil)
+    }
+
+    @Test("A small HDR crop keeps its clap, since squeezing 8 lines is invisible and showing them is not")
+    func smallHDRCropKeepsClap() throws {
+        let segment = try initSegment(transfer: AVCOL_TRC_SMPTE2084, cropLines: 4)
+        #expect(clapWords(segment) == [3840, 1, 2152, 1, 0, 1, 0, 1])
+    }
+
+    // AE#1260: a 2.39:1 film painted into 3840x2160 (bars of 276 lines; 0.1278 of the height each).
+    private let scopeArea = CGRect(x: 0, y: 276.0 / 2160, width: 1, height: 1608.0 / 2160)
+
+    @Test("AE#1260: an SDR frame without a crop of its own declares the host's area as a centred clap")
+    func sdrDeclaresHostArea() throws {
+        let segment = try initSegment(transfer: AVCOL_TRC_BT709, cropLines: 0, declaredPictureArea: scopeArea)
+        #expect(clapWords(segment) == [3840, 1, 1608, 1, 0, 1, 0, 1])
+    }
+
+    @Test("AE#1260: no area asked writes no clap")
+    func noAreaNoClap() throws {
+        let segment = try initSegment(transfer: AVCOL_TRC_BT709, cropLines: 0)
+        #expect(clapWords(segment) == nil)
+    }
+
+    @Test("AE#1260: the source's own crop wins over the host's area")
+    func sourceCropWins() throws {
+        let segment = try initSegment(transfer: AVCOL_TRC_BT709, declaredPictureArea: scopeArea)
+        #expect(clapWords(segment) == [3840, 1, 1600, 1, 0, 1, 0, 1])
+    }
+
+    @Test("AE#1260: PQ, HLG and Dolby Vision never get a declared clap",
+          arguments: [(AVCOL_TRC_SMPTE2084, false), (AVCOL_TRC_ARIB_STD_B67, false), (AVCOL_TRC_BT709, true)])
+    func hdrRefusesDeclaredArea(transfer: AVColorTransferCharacteristic, dolbyVision: Bool) throws {
+        let segment = try initSegment(transfer: transfer, dolbyVision: dolbyVision, cropLines: 0,
+                                      declaredPictureArea: scopeArea)
+        #expect(clapWords(segment) == nil)
     }
 }

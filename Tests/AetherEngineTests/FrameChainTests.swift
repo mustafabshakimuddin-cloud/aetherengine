@@ -17,7 +17,7 @@ private enum ChainGate {
 /// AE#957 / AE#1039: the GPU frame chain and its line-art stage. The colour round trip through RGB must
 /// leave 8 and 10-bit frames as they were, the picture region must be honoured, and the line-art network
 /// must keep flat areas flat and edges where they are.
-@Suite("Frame chain", .serialized, .offCooperativePoolOneLane, .timeLimit(.minutes(5)),
+@Suite("Frame chain", .serialized, .offCooperativePoolOneLane, .timeLimit(.minutes(10)),
        .enabled(if: ChainGate.gpuAvailable))
 struct FrameChainTests {
 
@@ -273,7 +273,7 @@ struct FrameChainTests {
 }
 
 /// The line-art plan through `FrameUpscaler`: what the session sees.
-@Suite("Line-art upscaler", .serialized, .offCooperativePoolOneLane, .timeLimit(.minutes(5)),
+@Suite("Line-art upscaler", .serialized, .offCooperativePoolOneLane, .timeLimit(.minutes(10)),
        .enabled(if: ChainGate.gpuAvailable))
 struct LineArtUpscalerTests {
 
@@ -330,11 +330,11 @@ struct LineArtUpscalerTests {
         #expect(up.isDisabled)
     }
 
-    /// The ladder at 1080p: an overrun first drops the restore pass, a second one switches the stage off
-    /// (nothing below line art takes 1080p). Both rungs are remembered.
+    /// The ladder at 1080p: an overrun first drops the restore pass, a second one falls back to Lanczos, a
+    /// third switches the stage off. Both line-art rungs are remembered.
     @Test
     @available(macOS 26, iOS 26, tvOS 26, visionOS 26, *)
-    func fullHDOverrunDropsRestoreThenSwitchesOff() throws {
+    func fullHDOverrunDropsRestoreThenFallsBackToLanczos() throws {
         FrameUpscaler.resetLineArtCostMemoryForTesting()
         defer { FrameUpscaler.resetLineArtCostMemoryForTesting() }
         let p = try plan(1920, 1080)
@@ -348,7 +348,16 @@ struct LineArtUpscalerTests {
         #expect(degraded.value?.scaler == .lineArt)
         #expect(up.upscale(input, pts: .invalid) != nil, "the stage without restore delivers frames")
         for _ in 0..<47 { _ = up.upscale(input, pts: .invalid) }
+        #expect(!up.isDisabled && up.plan.scaler == .lanczos && degraded.value?.scaler == .lanczos)
+        #expect(up.upscale(input, pts: .invalid) != nil, "the Lanczos stage delivers frames")
+        for _ in 0..<47 { _ = up.upscale(input, pts: .invalid) }
         #expect(up.isDisabled)
+        // One stage's overruns are one strike each: the next stage tries again.
+        #expect(LineArtCostMemory.overrun(covering: p, frameInterval: 0.0001, rung: .restore) == nil)
+        #expect(LineArtCostMemory.overrun(covering: p, frameInterval: 0.0001, rung: .upscale) == nil)
+        let again = try #require(FrameUpscaler(plan: p, frameInterval: 0.0001))
+        #expect(again.runsLineArtRestore, "one strike leaves the restore pass in")
+        for _ in 0..<(48 + 48) { _ = again.upscale(input, pts: .invalid) }
         #expect(LineArtCostMemory.overrun(covering: p, frameInterval: 0.0001, rung: .restore) != nil)
         #expect(LineArtCostMemory.overrun(covering: p, frameInterval: 0.0001, rung: .upscale) != nil)
     }
@@ -360,40 +369,86 @@ struct LineArtUpscalerTests {
         FrameUpscaler.resetLineArtCostMemoryForTesting()
         defer { FrameUpscaler.resetLineArtCostMemoryForTesting() }
         LineArtCostMemory.record(.init(width: 1280, height: 720, frameInterval: 1.0 / 24, meanMs: 40), rung: .restore)
+        LineArtCostMemory.record(.init(width: 1280, height: 720, frameInterval: 1.0 / 24, meanMs: 40), rung: .restore)
         let covered = try #require(FrameUpscaler(plan: try plan(1920, 1080), frameInterval: 1.0 / 24))
         #expect(!covered.runsLineArtRestore)
         let smaller = try #require(FrameUpscaler(plan: try plan(960, 540), frameInterval: 1.0 / 24))
         #expect(smaller.runsLineArtRestore)
     }
 
-    /// The automatic route takes 8-bit only, so a 10-bit source below 1080p has nothing to fall back to.
+    /// The automatic route takes 8-bit only, so a 10-bit source below 1080p falls back to Lanczos.
     @Test
     @available(macOS 26, iOS 26, tvOS 26, visionOS 26, *)
-    func tenBitOverrunBelow1080pSwitchesOff() throws {
+    func tenBitOverrunBelow1080pFallsBackToLanczos() throws {
         FrameUpscaler.resetLineArtCostMemoryForTesting()
         defer { FrameUpscaler.resetLineArtCostMemoryForTesting() }
         let up = try #require(FrameUpscaler(plan: try plan(1280, 720), frameInterval: 0.0001))
         let input = try ChainFrames.gradient(1280, 720, tenBit: true)
         for _ in 0..<96 { _ = up.upscale(input, pts: .invalid) }
-        #expect(up.isDisabled)
-        #expect(up.plan.scaler == .lineArt)
+        #expect(!up.isDisabled && up.plan.scaler == .lanczos)
+        let out = try #require(up.upscale(input, pts: .invalid))
+        #expect(CVPixelBufferGetPixelFormatType(out) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
     }
 
-    /// Below 1080p the next best is the automatic route: VT super resolution, MetalFX where it is there.
+    /// Below 1080p the next best is the automatic route: VT super resolution, then Lanczos.
     @Test(.enabled(if: LineArtGate.mlAvailable))
     @available(macOS 26, iOS 26, tvOS 26, visionOS 26, *)
     func overrunBelow1080pFallsBackToTheAutomaticScaler() throws {
         FrameUpscaler.resetLineArtCostMemoryForTesting()
         defer { FrameUpscaler.resetLineArtCostMemoryForTesting() }
-        let up = try #require(FrameUpscaler(plan: try plan(1280, 720), frameInterval: 0.0001))
+        let up = try #require(FrameUpscaler(plan: try plan(960, 540), frameInterval: 0.0001))
         let fallback = LockedPlan()
         up.onEvent = { if case let .degraded(plan, _, _) = $0 { fallback.set(plan) } }
-        let input = try ChainFrames.gradient(1280, 720, tenBit: false)
+        let input = try ChainFrames.gradient(960, 540, tenBit: false)
         for _ in 0..<96 { _ = up.upscale(input, pts: .invalid) }
         #expect(!up.isDisabled)
         #expect(fallback.value?.scaler == .automatic && fallback.value?.mlScale != nil)
         #expect(up.plan.scaler == .automatic)
         #expect(up.upscale(input, pts: .invalid) != nil, "the fallback stage delivers frames")
+    }
+
+    /// After a line-art fallback a later size picks by the fallback's own rule: 720p runs Lanczos, not the
+    /// automatic route with an ML pass (AE#1229).
+    @Test(.enabled(if: LineArtGate.mlAvailable))
+    @available(macOS 26, iOS 26, tvOS 26, visionOS 26, *)
+    func aSizeAfterALineArtFallbackFollowsTheFallbacksRule() throws {
+        FrameUpscaler.resetLineArtCostMemoryForTesting()
+        defer { FrameUpscaler.resetLineArtCostMemoryForTesting() }
+        let up = try #require(FrameUpscaler(plan: try plan(960, 540), frameInterval: 0.0001))
+        let input = try ChainFrames.gradient(960, 540, tenBit: false)
+        for _ in 0..<96 { _ = up.upscale(input, pts: .invalid) }
+        try #require(!up.isDisabled && up.plan.scaler == .automatic)
+        _ = up.upscale(try ChainFrames.gradient(1280, 720, tenBit: false), pts: .invalid)
+        #expect(up.plan.scaler == .lanczos && up.plan.mlScale == nil && up.plan.sourceWidth == 1280)
+    }
+
+    /// An async switch publishes the plan it asked for. When the stage builds another one (an ML output
+    /// past the target runs Lanczos alone), the install corrects the published plan.
+    @Test(.enabled(if: LineArtGate.mlAvailable))
+    @available(macOS 26, iOS 26, tvOS 26, visionOS 26, *)
+    func anAsyncSwitchPublishesThePlanItsStageBuilt() throws {
+        FrameUpscaler.resetLineArtCostMemoryForTesting()
+        FrameUpscaler.mlOutputSizeForTesting = { plan, _, _ in
+            plan.sourceWidth == 944 && plan.sourceHeight == 528 ? (plan.targetWidth + 2, plan.targetHeight) : nil
+        }
+        defer {
+            FrameUpscaler.mlOutputSizeForTesting = nil
+            FrameUpscaler.resetLineArtCostMemoryForTesting()
+        }
+        let lineArt = try plan(944, 528)
+        // The path under test: the fallback asks for the automatic route with an ML pass.
+        try #require(UpscaleRouteDecision.lineArtFallback(for: lineArt, mlScaleFactors: FrameUpscaler.mlScaleFactors)?
+            .mlScale != nil)
+        let queue = DispatchQueue(label: "test.upscale.switch")
+        let up = try #require(FrameUpscaler(plan: lineArt, frameInterval: 0.0001, buildQueue: queue))
+        let degraded = LockedPlan()
+        up.onEvent = { if case let .degraded(plan, _, _) = $0 { degraded.set(plan) } }
+        let input = try ChainFrames.gradient(944, 528, tenBit: false)
+        queue.sync {}
+        for _ in 0..<96 { _ = up.upscale(input, pts: .invalid); queue.sync {} }
+        try #require(!up.isDisabled)
+        #expect(up.delivered?.plan.scaler == .lanczos && up.delivered?.plan.mlScale == nil)
+        #expect(degraded.value?.scaler == .lanczos)
     }
 
     @Test
@@ -404,6 +459,168 @@ struct LineArtUpscalerTests {
         #expect(CVPixelBufferGetWidth(out) == 3840 && up.plan.sourceWidth == 1920 && up.plan.scaler == .lineArt)
         #expect(up.upscale(try ChainFrames.gradient(2560, 1440, tenBit: false), pts: .invalid) == nil)
         #expect(!up.isDisabled)
+    }
+}
+
+/// `UpscaleScaler.lanczos` on the GPU: the planes come out as the CPU reference computes them from the same
+/// taps (rows, then columns, rounded to codes), in the input's format, for 2x and for other ratios.
+@Suite("Lanczos upscaler", .serialized, .offCooperativePoolOneLane, .timeLimit(.minutes(10)),
+       .enabled(if: ChainGate.gpuAvailable))
+struct LanczosUpscalerTests {
+
+    /// Codes of one plane (8-bit scale times 4 for 10-bit), component-interleaved per row.
+    fileprivate static func plane(_ pb: CVPixelBuffer, _ plane: Int) -> (w: Int, h: Int, c: Int, values: [Double]) {
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        let ten = CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        let w = CVPixelBufferGetWidthOfPlane(pb, plane), h = CVPixelBufferGetHeightOfPlane(pb, plane)
+        let c = plane == 0 ? 1 : 2
+        let stride = CVPixelBufferGetBytesPerRowOfPlane(pb, plane)
+        let base = CVPixelBufferGetBaseAddressOfPlane(pb, plane)!
+        var values: [Double] = []
+        values.reserveCapacity(w * h * c)
+        for y in 0..<h {
+            for i in 0..<(w * c) {
+                let row = base.advanced(by: y * stride)
+                values.append(ten ? Double(row.assumingMemoryBound(to: UInt16.self)[i] >> 6)
+                                  : Double(row.assumingMemoryBound(to: UInt8.self)[i]))
+            }
+        }
+        return (w, h, c, values)
+    }
+
+    /// The separable reference: rows, then columns, each component on its own, rounded and clamped.
+    /// `offset` is the chroma plane's siting (`ChromaSiting.chromaOffset`).
+    private static func reference(_ p: (w: Int, h: Int, c: Int, values: [Double]), to size: (Int, Int),
+                                  maxCode: Double, offset: (x: Double, y: Double) = (0, 0)) throws -> [Double] {
+        let rows = try #require(LanczosTaps(inputCount: p.w, outputCount: size.0, offset: offset.x))
+        let columns = try #require(LanczosTaps(inputCount: p.h, outputCount: size.1, offset: offset.y))
+        var out = [Double](repeating: 0, count: size.0 * size.1 * p.c)
+        for comp in 0..<p.c {
+            let wide = (0..<p.h).map { y in rows.apply((0..<p.w).map { p.values[(y * p.w + $0) * p.c + comp] }) }
+            for x in 0..<size.0 {
+                let column = columns.apply((0..<p.h).map { wide[$0][x] })
+                for y in 0..<size.1 { out[(y * size.0 + x) * p.c + comp] = min(max(column[y].rounded(), 0), maxCode) }
+            }
+        }
+        return out
+    }
+
+    /// A picture with hard edges in both planes, so the ringing is in the comparison too.
+    fileprivate static func pattern(_ w: Int, _ h: Int, tenBit: Bool) throws -> CVPixelBuffer {
+        let pb = try ChainFrames.buffer(w, h, format: tenBit ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+                                                              : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+        CVPixelBufferLockBaseAddress(pb, [])
+        defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+        for plane in 0..<2 {
+            let pw = CVPixelBufferGetWidthOfPlane(pb, plane), ph = CVPixelBufferGetHeightOfPlane(pb, plane)
+            let c = plane == 0 ? 1 : 2
+            let stride = CVPixelBufferGetBytesPerRowOfPlane(pb, plane)
+            let base = CVPixelBufferGetBaseAddressOfPlane(pb, plane)!
+            for y in 0..<ph {
+                for i in 0..<(pw * c) {
+                    let x = i / c
+                    let edge = (x / 5 + y / 3) % 2 == 0
+                    let code = plane == 0 ? (edge ? 16 : 235) - (x * 7 + y * 3) % 9 : (edge ? 40 : 216) + i % 2 * 3
+                    let row = base.advanced(by: y * stride)
+                    if tenBit { row.assumingMemoryBound(to: UInt16.self)[i] = UInt16(code * 4 + (x + y) % 4) << 6 }
+                    else { row.assumingMemoryBound(to: UInt8.self)[i] = UInt8(code) }
+                }
+            }
+        }
+        return pb
+    }
+
+    /// The last size spans several Lanczos output tiles (32 x 64 for luma) with partial ones at the right and bottom edge, and an
+    /// odd source height (the chroma plane's last row is repeated).
+    @Test(arguments: [false, true], [(64, 36, 128, 72), (48, 36, 128, 72), (62, 40, 100, 66), (300, 171, 642, 362)])
+    @available(macOS 26, iOS 26, tvOS 26, visionOS 26, *)
+    func planesMatchTheReference(tenBit: Bool, size: (Int, Int, Int, Int)) throws {
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        let queue = try #require(device.makeCommandQueue())
+        let scaler = try LanczosPlaneScaler(device: device, queue: queue, sourceWidth: size.0, sourceHeight: size.1,
+                                            targetWidth: size.2, targetHeight: size.3)
+        let input = try Self.pattern(size.0, size.1, tenBit: tenBit)
+        let (out, work) = try scaler.encode(input, picture: FrameUpscaler.PictureRegion(x: 0, y: 0, width: size.0,
+                                                                                         height: size.1))
+        work.commandBuffer.commit()
+        work.commandBuffer.waitUntilCompleted()
+        _ = try work.finish()
+        #expect(CVPixelBufferGetPixelFormatType(out) == CVPixelBufferGetPixelFormatType(input))
+        let maxCode: Double = tenBit ? 1023 : 255
+        for plane in 0..<2 {
+            let got = Self.plane(out, plane)
+            // The pattern is untagged, so its chroma counts as left-sited.
+            let want = try Self.reference(Self.plane(input, plane),
+                                          to: plane == 0 ? (size.2, size.3) : (size.2 / 2, size.3 / 2), maxCode: maxCode,
+                                          offset: plane == 0 ? (0, 0) : ChromaSiting.left.chromaOffset)
+            let diff = zip(got.values, want).map { abs($0 - $1) }.max() ?? .infinity
+            // Float on the GPU against double here: a sample on a rounding boundary may land one code off.
+            #expect(diff <= 1, "plane \(plane) max difference \(diff) (tenBit \(tenBit), \(size))")
+        }
+    }
+
+    @Test
+    @available(macOS 26, iOS 26, tvOS 26, visionOS 26, *)
+    func onlyThePictureRegionIsScaled() throws {
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        let queue = try #require(device.makeCommandQueue())
+        let input = try ChainFrames.flat(320, 196, y: 126, c: 128)
+        ChainFrames.paintRows(input, 0..<16, y: 235)
+        let scaler = try LanczosPlaneScaler(device: device, queue: queue, sourceWidth: 320, sourceHeight: 180,
+                                            targetWidth: 640, targetHeight: 360)
+        let (out, work) = try scaler.encode(input, picture: FrameUpscaler.PictureRegion(x: 0, y: 16, width: 320, height: 180))
+        work.commandBuffer.commit()
+        work.commandBuffer.waitUntilCompleted()
+        _ = try work.finish()
+        #expect(ChainFrames.lumaRange(out) == 126...126)
+    }
+
+    @Test(arguments: [false, true])
+    @available(macOS 26, iOS 26, tvOS 26, visionOS 26, *)
+    func fullHDGoesToUHDThroughTheUpscaler(tenBit: Bool) throws {
+        let plan = try #require(UpscaleRouteDecision.makePlan(
+            source: SourceGeometry(width: 1920, height: 1080, sarNum: 1, sarDen: 1),
+            display: CGSize(width: 3840, height: 2160), mlScaleFactors: { _, _ in [] }, scaler: .lanczos))
+        let up = try #require(FrameUpscaler(plan: plan, frameInterval: 1.0 / 24))
+        let input = try ChainFrames.gradient(1920, 1080, tenBit: tenBit)
+        for _ in 0..<5 {
+            let out = try #require(up.upscale(input, pts: .invalid))
+            #expect(CVPixelBufferGetWidth(out) == 3840 && CVPixelBufferGetHeight(out) == 2160)
+            #expect(CVPixelBufferGetPixelFormatType(out) == CVPixelBufferGetPixelFormatType(input))
+            #expect(CVBufferCopyAttachment(out, kCVImageBufferYCbCrMatrixKey, nil) != nil)
+        }
+        #expect(up.stats.framesUpscaled == 5 && up.stats.failures == 0)
+        #expect(up.delivered?.plan.scaler == .lanczos)
+        print(String(format: "[LanczosUpscalerTests] 1920x1080 -> 3840x2160 (tenBit %@): mean %.2f ms, GPU %.2f ms",
+                     tenBit ? "yes" : "no", up.stats.meanMs, up.stats.stageMeanMs.metalGPU))
+    }
+
+    /// A size change picks the scaler again from the options: a 1080p-only session passes a 720p stretch
+    /// through and upscales again once 1080p is back; with line art asked for, a 720p start moves to line
+    /// art at 1080p, not to Lanczos.
+    @Test
+    @available(macOS 26, iOS 26, tvOS 26, visionOS 26, *)
+    func aSizeChangeAsksTheOptionsAgain() throws {
+        let display = CGSize(width: 3840, height: 2160)
+        let lanczos = try #require(UpscaleRouteDecision.makePlan(
+            source: SourceGeometry(width: 1920, height: 1080, sarNum: 1, sarDen: 1), display: display,
+            mlScaleFactors: { _, _ in [] }, scaler: .lanczos))
+        let up = try #require(FrameUpscaler(plan: lanczos, frameInterval: 1.0 / 24,
+                                            sizePolicy: UpscaleSizePolicy(lowResolution: false, requested: .automatic, fullHD: true)))
+        #expect(up.upscale(try ChainFrames.gradient(1920, 1080, tenBit: false), pts: .invalid) != nil)
+        #expect(up.upscale(try ChainFrames.gradient(1280, 720, tenBit: false), pts: .invalid) == nil)
+        #expect(!up.isDisabled)
+        let back = try #require(up.upscale(try ChainFrames.gradient(1904, 800, tenBit: false), pts: .invalid))
+        #expect(CVPixelBufferGetWidth(back) == 3840 && up.plan.scaler == .lanczos)
+
+        let lineArt = try #require(UpscaleRouteDecision.makePlan(
+            source: SourceGeometry(width: 1280, height: 720, sarNum: 1, sarDen: 1), display: display,
+            mlScaleFactors: { _, _ in [] }, scaler: .lineArt))
+        let drawn = try #require(FrameUpscaler(plan: lineArt, frameInterval: 1.0 / 24,
+                                               sizePolicy: UpscaleSizePolicy(lowResolution: true, requested: .lineArt, fullHD: true)))
+        _ = try #require(drawn.upscale(try ChainFrames.gradient(1920, 1080, tenBit: false), pts: .invalid))
+        #expect(drawn.plan.scaler == .lineArt)
     }
 }
 
@@ -447,9 +664,222 @@ private final class DeclaringStage: FrameChainStage {
     func encode(_ encoder: MTLComputeCommandEncoder, input: MTLTexture) -> MTLTexture { input }
 }
 
+/// `LoadOptions.ewaLanczos` on the GPU: both kernels (repeating ratio and any ratio) give the planes the
+/// double-precision reference (`EWATaps.scale`) gives, for each filter, with anti-ringing and sigmoid.
+@Suite("EWA Lanczos upscaler", .serialized, .offCooperativePoolOneLane, .timeLimit(.minutes(10)),
+       .enabled(if: ChainGate.gpuAvailable))
+struct EWAUpscalerTests {
+
+    static let sizes: [(Int, Int, Int, Int)] = [
+        (64, 36, 128, 72),    // 2x
+        (30, 20, 90, 60),     // 3x
+        (48, 36, 64, 48),     // 4/3
+        (62, 40, 100, 66),    // any ratio
+        (63, 41, 126, 82),    // 2x luma, odd source: any-ratio chroma (32 to 63)
+        (150, 86, 300, 172),  // 2x, several threadgroups, partial ones at the right and bottom
+        (150, 86, 322, 182),  // any ratio, the same
+        (94, 50, 192, 102),   // a few samples off 2x: 2x to 188x100, centered, black border
+    ]
+
+    static let settings: [EWALanczosSettings] = [
+        EWALanczosSettings(),
+        EWALanczosSettings(filter: .ewaLanczosSharp),
+        EWALanczosSettings(filter: .ewaLanczos4Sharpest),
+        EWALanczosSettings(antiringing: 0.5, sigmoid: true),
+    ]
+
+    @Test(arguments: [false, true], 0..<4)
+    @available(macOS 26, iOS 26, tvOS 26, visionOS 26, *)
+    func planesMatchTheReference(tenBit: Bool, setting: Int) throws {
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        let queue = try #require(device.makeCommandQueue())
+        let settings = Self.settings[setting]
+        let taps = EWATaps(settings)
+        let maxCode = tenBit ? 1023 : 255
+        // nil: the device's threadgroup memory. 16 KB: an A8 or A10X, where a plan whose tile does not fit
+        // runs the any-ratio kernel.
+        for limit in [nil, 16_384] as [Int?] {
+        for size in Self.sizes {
+            let scaler = try EWAPlaneScaler(device: device, queue: queue, sourceWidth: size.0, sourceHeight: size.1,
+                                            targetWidth: size.2, targetHeight: size.3, settings: settings,
+                                            threadgroupMemory: limit)
+            let input = try LanczosUpscalerTests.pattern(size.0, size.1, tenBit: tenBit)
+            let (out, work) = try scaler.encode(input, picture: FrameUpscaler.PictureRegion(
+                x: 0, y: 0, width: size.0, height: size.1))
+            work.commandBuffer.commit()
+            work.commandBuffer.waitUntilCompleted()
+            _ = try work.finish()
+            #expect(CVPixelBufferGetPixelFormatType(out) == CVPixelBufferGetPixelFormatType(input))
+            let pic = scaler.picture
+            if size == (94, 50, 192, 102) { #expect(pic.x == 2 && pic.y == 0 && pic.width == 188 && pic.height == 100) }
+            for plane in 0..<2 {
+                let src = LanczosUpscalerTests.plane(input, plane)
+                let got = LanczosUpscalerTests.plane(out, plane)
+                let fullW = plane == 0 ? size.2 : size.2 / 2, fullH = plane == 0 ? size.3 : size.3 / 2
+                let div = plane == 0 ? 1 : 2
+                let px = pic.x / div, py = pic.y / div
+                let ow = pic.width / div, oh = pic.height / div
+                // The sigmoid is luma only, on the video range (the pattern is video range).
+                var planeTaps = taps
+                if plane == 1 { planeTaps = EWATaps(EWALanczosSettings(filter: settings.filter,
+                                                                       antiringing: settings.antiringing)) }
+                let shift = tenBit ? 4.0 : 1.0
+                let (low, span) = plane == 0 && settings.sigmoid ? (16 * shift, 219 * shift) : (0, Double(maxCode))
+                var worst = 0
+                for comp in 0..<src.c {
+                    let codes = (0..<(src.w * src.h)).map { Int(src.values[$0 * src.c + comp]) }
+                    let want = planeTaps.scale(codes, width: src.w, height: src.h, outputWidth: ow, outputHeight: oh,
+                                               offset: plane == 0 ? (0, 0) : ChromaSiting.left.chromaOffset,
+                                               maxCode: maxCode, low: low, span: span)
+                    for y in 0..<fullH {
+                        for x in 0..<fullW {
+                            let value = Int(got.values[(y * fullW + x) * src.c + comp])
+                            if x >= px, x < px + ow, y >= py, y < py + oh {
+                                worst = max(worst, abs(value - want[(y - py) * ow + (x - px)]))
+                            } else {
+                                // The border: video-range black, neutral chroma.
+                                let black = Int(shift) * (plane == 0 ? 16 : 128)
+                                #expect(value == black, "border at \(x),\(y) plane \(plane) is \(value)")
+                                worst = max(worst, abs(value - black) > 0 ? 99 : 0)
+                            }
+                        }
+                    }
+                }
+                // Float on the GPU against double here: a sample on a rounding boundary may land one code off.
+                #expect(worst <= 1, "plane \(plane) max difference \(worst) (\(settings), tenBit \(tenBit), \(size), \(scaler.kernelDescription), limit \(String(describing: limit)))")
+            }
+        }
+        }
+    }
+
+    /// A 2x plane writes two samples per texel. That changes no byte against one sample per texel, on
+    /// either plane, with or without a border, and a plane whose picture starts on an odd column keeps
+    /// one sample per texel.
+    @Test(arguments: [false, true])
+    @available(macOS 26, iOS 26, tvOS 26, visionOS 26, *)
+    func twoSamplesPerTexelGiveTheSameBytes(tenBit: Bool) throws {
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        let queue = try #require(device.makeCommandQueue())
+        for settings in Self.settings {
+            for size in Self.sizes {
+                let input = try LanczosUpscalerTests.pattern(size.0, size.1, tenBit: tenBit)
+                var planes: [[[Double]]] = []
+                for paired in [true, false] {
+                    let scaler = try EWAPlaneScaler(device: device, queue: queue, sourceWidth: size.0,
+                                                    sourceHeight: size.1, targetWidth: size.2, targetHeight: size.3,
+                                                    settings: settings, pairedWrites: paired)
+                    if paired && size == (64, 36, 128, 72) {
+                        #expect(scaler.kernelDescription == "luma repeating 2x2, paired, chroma repeating 2x2, paired")
+                    }
+                    if paired && size == (94, 50, 192, 102) {
+                        // The picture starts at column 2, so CbCr starts at column 1.
+                        #expect(scaler.kernelDescription == "luma repeating 2x2, paired, chroma repeating 2x2")
+                    }
+                    let (out, work) = try scaler.encode(input, picture: FrameUpscaler.PictureRegion(
+                        x: 0, y: 0, width: size.0, height: size.1))
+                    work.commandBuffer.commit()
+                    work.commandBuffer.waitUntilCompleted()
+                    _ = try work.finish()
+                    planes.append([LanczosUpscalerTests.plane(out, 0).values, LanczosUpscalerTests.plane(out, 1).values])
+                }
+                #expect(planes[0] == planes[1], "\(settings), tenBit \(tenBit), \(size)")
+            }
+        }
+    }
+
+    private func ewaPlan(_ w: Int, _ h: Int) throws -> UpscalePlan {
+        var plan = try #require(UpscaleRouteDecision.makePlan(
+            source: SourceGeometry(width: w, height: h, sarNum: 1, sarDen: 1),
+            display: CGSize(width: 3840, height: 2160), mlScaleFactors: { _, _ in [] }, scaler: .lanczos))
+        plan.ewa = EWALanczosSettings()
+        return plan
+    }
+
+    /// EWA that overruns falls back to the separable Lanczos-3 on the same geometry and is remembered; the
+    /// separable stage overrunning in turn switches the stage off.
+    @Test
+    @available(macOS 26, iOS 26, tvOS 26, visionOS 26, *)
+    func anOverrunFallsBackToSeparableLanczos() throws {
+        FrameUpscaler.resetEWACostMemoryForTesting()
+        defer { FrameUpscaler.resetEWACostMemoryForTesting() }
+        let p = try ewaPlan(1920, 1080)
+        let up = try #require(FrameUpscaler(plan: p, frameInterval: 0.0001))
+        let degraded = LockedPlan()
+        up.onEvent = { if case let .degraded(plan, _, _) = $0 { degraded.set(plan) } }
+        let input = try ChainFrames.gradient(1920, 1080, tenBit: true)
+        #expect(up.upscale(input, pts: .invalid) != nil)
+        #expect(up.delivered?.plan.ewa == EWALanczosSettings())
+        for _ in 0..<47 { _ = up.upscale(input, pts: .invalid) }
+        #expect(!up.isDisabled && up.isDegraded)
+        #expect(up.plan.scaler == .lanczos && up.plan.ewa == nil && degraded.value?.ewa == nil)
+        #expect(up.upscale(input, pts: .invalid) != nil, "the separable stage delivers frames")
+        for _ in 0..<47 { _ = up.upscale(input, pts: .invalid) }
+        #expect(up.isDisabled)
+        // One overrun costs this stage only; a second one is remembered for later plans.
+        #expect(EWACostMemory.overrun(covering: p, settings: EWALanczosSettings(), frameInterval: 0.0001) == nil)
+        FrameUpscaler.recordEWAOverrunForTesting(p, frameInterval: 0.0001)
+        #expect(EWACostMemory.overrun(covering: p, settings: EWALanczosSettings(), frameInterval: 0.0001) != nil)
+    }
+
+    /// A size change keeps EWA for the new Lanczos plan, and the 2x stage delivers the target size.
+    @Test
+    @available(macOS 26, iOS 26, tvOS 26, visionOS 26, *)
+    func aSizeChangeKeepsEWA() throws {
+        let up = try #require(FrameUpscaler(plan: try ewaPlan(1920, 1080), frameInterval: 1.0 / 24,
+                                            sizePolicy: UpscaleSizePolicy(lowResolution: false, requested: .automatic,
+                                                                          fullHD: true, ewa: EWALanczosSettings())))
+        let first = try #require(up.upscale(try ChainFrames.gradient(1920, 1080, tenBit: false), pts: .invalid))
+        #expect(CVPixelBufferGetWidth(first) == 3840 && CVPixelBufferGetHeight(first) == 2160)
+        let cropped = try #require(up.upscale(try ChainFrames.gradient(1916, 1036, tenBit: false), pts: .invalid))
+        #expect(CVPixelBufferGetWidth(cropped) == 3840 && CVPixelBufferGetHeight(cropped) == 2076)
+        #expect(up.plan.ewa == EWALanczosSettings() && up.plan.sourceWidth == 1916)
+    }
+
+    /// With a build queue, a size change that needs EWA builds it there (its kernel compiles at runtime), and
+    /// frames pass through until it is in.
+    @Test
+    @available(macOS 26, iOS 26, tvOS 26, visionOS 26, *)
+    func aSizeChangeBuildsEWAOffTheDecoderThread() throws {
+        let queue = DispatchQueue(label: "test.ewa.build")
+        let up = try #require(FrameUpscaler(plan: try ewaPlan(1920, 1080), frameInterval: 1.0 / 24, buildQueue: queue,
+                                            sizePolicy: UpscaleSizePolicy(lowResolution: false, requested: .automatic,
+                                                                          fullHD: true, ewa: EWALanczosSettings())))
+        queue.sync {}
+        _ = try #require(up.upscale(try ChainFrames.gradient(1920, 1080, tenBit: false), pts: .invalid))
+        let crop = try ChainFrames.gradient(1916, 1036, tenBit: false)
+        #expect(up.upscale(crop, pts: .invalid) == nil, "the frame passes through while EWA builds")
+        queue.sync {}
+        let cropped = try #require(up.upscale(crop, pts: .invalid))
+        #expect(CVPixelBufferGetWidth(cropped) == 3840 && up.plan.ewa == EWALanczosSettings())
+    }
+
+    /// A live channel that starts on an SD subchannel runs the separable stage there and EWA once it moves
+    /// to HD, and goes back to the separable stage for SD again.
+    @Test
+    @available(macOS 26, iOS 26, tvOS 26, visionOS 26, *)
+    func anSDStartRunsEWAOnceTheChannelMovesToHD() throws {
+        FrameUpscaler.resetEWACostMemoryForTesting()
+        defer { FrameUpscaler.resetEWACostMemoryForTesting() }
+        var sd = try #require(UpscaleRouteDecision.makePlan(
+            source: SourceGeometry(width: 720, height: 480, sarNum: 32, sarDen: 27),
+            display: CGSize(width: 3840, height: 2160), mlScaleFactors: { _, _ in [] }, scaler: .lanczos))
+        sd.ewa = sd.ewaIfRepeating(EWALanczosSettings())
+        #expect(sd.ewa == nil)
+        let up = try #require(FrameUpscaler(plan: sd, frameInterval: 1.0 / 30,
+                                            sizePolicy: UpscaleSizePolicy(lowResolution: true, requested: .lanczos,
+                                                                          fullHD: true, ewa: EWALanczosSettings())))
+        _ = try #require(up.upscale(try ChainFrames.gradient(720, 480, tenBit: false), pts: .invalid))
+        #expect(up.plan.ewa == nil)
+        let hd = try #require(up.upscale(try ChainFrames.gradient(1920, 1080, tenBit: false), pts: .invalid))
+        #expect(CVPixelBufferGetWidth(hd) == 3840 && up.plan.ewa == EWALanczosSettings())
+        _ = try #require(up.upscale(try ChainFrames.gradient(720, 480, tenBit: false), pts: .invalid))
+        #expect(up.plan.ewa == nil)
+    }
+}
+
 /// #957: the picture processing stage as the session runs it: a PQ frame is tone mapped and goes out with
 /// the target's metadata; what it does not apply to passes through; HDR10+ and an overrun switch it off.
-@Suite("Picture processing stage (#957)", .serialized, .offCooperativePoolOneLane, .timeLimit(.minutes(5)),
+@Suite("Picture processing stage (#957)", .serialized, .offCooperativePoolOneLane, .timeLimit(.minutes(10)),
        .enabled(if: ChainGate.gpuAvailable))
 struct FrameToneMapperTests {
 

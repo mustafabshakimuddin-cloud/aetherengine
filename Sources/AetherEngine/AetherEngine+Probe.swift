@@ -15,18 +15,29 @@ extension AetherEngine {
     ///
     /// - Parameters:
     ///   - url: Media source (`file://`, `http://`, or `https://`).
-    ///   - options: Read for `httpHeaders` and `skipsContainerAttachments`; other flags ignored (no playback session).
+    ///   - options: Read for `httpHeaders`, `skipsContainerAttachments`, `untaggedVideoColor` and `decryption`; other flags ignored (no playback session).
     ///   - limits: Optional shared input, packet and monotonic time limits.
     ///   - cancellation: Optional one-shot token, callable from another thread or a task cancellation handler.
+    ///   - discTitleID: On a disc, the title to open (an id from `discTitles`), so tracks, duration and
+    ///     `discChapters` describe it. Nil or an id the disc lacks opens the main title, as `load` does.
+    ///     The Atmos and detail probes take it too (AE#1172).
+    ///   - discPlaylist: On a Blu-ray, the title to open by its playlist file (`00800.mpls`, as
+    ///     `TitleInfo.playlist` names it; case and the `.mpls` suffix do not matter). Wins over
+    ///     `discTitleID`. A name the disc lacks or does not list as a title, or any name on a DVD, opens the
+    ///     main title. A folder reads every playlist for it, so `discTitles` is the whole disc, unless the name
+    ///     is the folder's own `preferredPlaylist` (AE#1171).
     /// - Throws: Open errors, `ProbeError` for a controlled stop, or `CancellationError`.
     public nonisolated static func probe(
         url: URL,
         options: LoadOptions = .init(),
         limits: ProbeLimits? = nil,
-        cancellation: ProbeCancellation? = nil
+        cancellation: ProbeCancellation? = nil,
+        discTitleID: Int? = nil,
+        discPlaylist: String? = nil
     ) throws -> SourceProbe {
         try probe(source: .url(url), options: options, detecting: [],
-                  limits: limits, cancellation: cancellation)
+                  limits: limits, cancellation: cancellation, discTitleID: discTitleID,
+                  discPlaylist: discPlaylist)
     }
 
     /// `probe(url:)` for a custom byte source (AetherEngine#27). Caller retains reader ownership; cursor is left at an unspecified position and `close()` is NOT called. Pass a fresh (or rewound) reader to `load(source:)` afterwards. `SourceProbe.url` is `aether-custom://source` for custom readers.
@@ -34,10 +45,13 @@ extension AetherEngine {
         source: MediaSource,
         options: LoadOptions = .init(),
         limits: ProbeLimits? = nil,
-        cancellation: ProbeCancellation? = nil
+        cancellation: ProbeCancellation? = nil,
+        discTitleID: Int? = nil,
+        discPlaylist: String? = nil
     ) throws -> SourceProbe {
         try probe(source: source, options: options, detecting: [],
-                  limits: limits, cancellation: cancellation)
+                  limits: limits, cancellation: cancellation, discTitleID: discTitleID,
+                  discPlaylist: discPlaylist)
     }
 
     // MARK: - Bounded, opt-in Atmos/JOC detail probe
@@ -80,10 +94,13 @@ extension AetherEngine {
         options: LoadOptions = .init(),
         atmosDetection: AtmosDetectionOptions = .init(),
         limits: ProbeLimits? = nil,
-        cancellation: ProbeCancellation? = nil
+        cancellation: ProbeCancellation? = nil,
+        discTitleID: Int? = nil,
+        discPlaylist: String? = nil
     ) throws -> SourceProbe {
         try probe(source: .url(url), options: options, detecting: .atmos, atmosDetection: atmosDetection,
-                  limits: limits, cancellation: cancellation)
+                  limits: limits, cancellation: cancellation, discTitleID: discTitleID,
+                  discPlaylist: discPlaylist)
     }
 
     /// `probeDetectingAtmos(url:)` for a custom byte source. Same reader-ownership contract as `probe(source:)`:
@@ -93,10 +110,13 @@ extension AetherEngine {
         options: LoadOptions = .init(),
         atmosDetection: AtmosDetectionOptions = .init(),
         limits: ProbeLimits? = nil,
-        cancellation: ProbeCancellation? = nil
+        cancellation: ProbeCancellation? = nil,
+        discTitleID: Int? = nil,
+        discPlaylist: String? = nil
     ) throws -> SourceProbe {
         try probe(source: source, options: options, detecting: .atmos, atmosDetection: atmosDetection,
-                  limits: limits, cancellation: cancellation)
+                  limits: limits, cancellation: cancellation, discTitleID: discTitleID,
+                  discPlaylist: discPlaylist)
     }
 
     // MARK: - Bounded, opt-in detail probe
@@ -142,11 +162,14 @@ extension AetherEngine {
         atmosDetection: AtmosDetectionOptions = .init(),
         hdr10PlusDetection: HDR10PlusDetectionOptions = .init(),
         limits: ProbeLimits? = nil,
-        cancellation: ProbeCancellation? = nil
+        cancellation: ProbeCancellation? = nil,
+        discTitleID: Int? = nil,
+        discPlaylist: String? = nil
     ) throws -> SourceProbe {
         try probe(source: .url(url), options: options, detecting: detecting,
                   atmosDetection: atmosDetection, hdr10PlusDetection: hdr10PlusDetection,
-                  limits: limits, cancellation: cancellation)
+                  limits: limits, cancellation: cancellation, discTitleID: discTitleID,
+                  discPlaylist: discPlaylist)
     }
 
     /// `probe(url:detecting:)` for a custom byte source (SMB, WebDAV, a disc image, anything behind an
@@ -159,7 +182,9 @@ extension AetherEngine {
         atmosDetection: AtmosDetectionOptions = .init(),
         hdr10PlusDetection: HDR10PlusDetectionOptions = .init(),
         limits: ProbeLimits? = nil,
-        cancellation: ProbeCancellation? = nil
+        cancellation: ProbeCancellation? = nil,
+        discTitleID: Int? = nil,
+        discPlaylist: String? = nil
     ) throws -> SourceProbe {
         let control = try limits != nil || cancellation != nil
             ? ProbeControl(limits: limits, cancellation: cancellation) : nil
@@ -182,7 +207,9 @@ extension AetherEngine {
             switch source {
             case .url(let u):
                 displayURL = u
-                if let control {
+                // AE#1181: a local MPD names remote files; it takes the DASH open below, like a
+                // remote one the controlled read recognizes.
+                if let control, !Demuxer.isLocalDASHManifest(u) {
                     let reader: IOReader
                     if u.isFileURL {
                         guard let file = FileIOReader(url: u) else { throw DemuxerError.openFailed(code: -1) }
@@ -214,25 +241,32 @@ extension AetherEngine {
                         try demuxer.open(url: u, extraHeaders: options.httpHeaders,
                                          profile: probeOpenProfile(limits: nil, options: options))
                     } else {
-                        try demuxer.open(reader: counted, profile: probeOpenProfile(limits: limits, options: options))
+                        try demuxer.open(reader: counted, profile: probeOpenProfile(limits: limits, options: options),
+                                         selectTitleID: discTitleID, selectPlaylist: discPlaylist)
                     }
                 } else {
                     try demuxer.open(url: u, extraHeaders: options.httpHeaders,
-                                     profile: probeOpenProfile(limits: nil, options: options))
+                                     profile: probeOpenProfile(limits: nil, options: options),
+                                     selectTitleID: discTitleID, selectPlaylist: discPlaylist)
                 }
             case .custom(let reader, let formatHint):
                 displayURL = URL(string: "aether-custom://source")!
                 if let control {
                     try demuxer.open(reader: ProbeIOReader(reader: reader, control: control),
-                                     formatHint: formatHint, profile: probeOpenProfile(limits: limits, options: options))
+                                     formatHint: formatHint, profile: probeOpenProfile(limits: limits, options: options),
+                                     selectTitleID: discTitleID, selectPlaylist: discPlaylist)
                 } else {
                     try demuxer.open(reader: reader, formatHint: formatHint,
-                                     profile: probeOpenProfile(limits: nil, options: options))
+                                     profile: probeOpenProfile(limits: nil, options: options),
+                                     selectTitleID: discTitleID, selectPlaylist: discPlaylist)
                 }
             }
             try control?.check()
         } catch {
             try control?.check()
+            // AE#1180: the typed refusal a host can branch on, not the demuxer's internal error.
+            if case .encryptedWithoutKey? = error as? DemuxerError { throw AetherEngineError.encryptedWithoutKey }
+            if case .decryptionFailed? = error as? DemuxerError { throw AetherEngineError.decryptionFailed }
             throw error
         }
 
@@ -325,6 +359,8 @@ extension AetherEngine {
     /// budget sized for a header.
     private nonisolated static func probeOpenProfile(limits: ProbeLimits?, options: LoadOptions) -> DemuxerOpenProfile {
         let base = DemuxerOpenProfile.playback.skippingAttachments(options.skipsContainerAttachments)
+            .withUntaggedVideoColor(options.untaggedVideoColor)
+            .withDecryption(options.decryption)
         guard let limits else { return base }
         var profile = base
         // FFmpeg has a minimum probe size. The input seam still enforces smaller caller limits.
@@ -414,6 +450,9 @@ extension AetherEngine {
             dvBLCompatID: dvBLCompatID,
             containerFormat: demuxer.containerFormatName,
             discTitles: demuxer.discTitleInfos(),
+            selectedDiscTitleID: demuxer.selectedDiscTitleID,
+            discChapters: demuxer.discChapterInfos(),
+            discPlaylistInventory: demuxer.discPlaylistInventory,
             audioTracks: demuxer.audioTrackInfos(),
             subtitleTracks: demuxer.subtitleTrackInfos(),
             metadata: demuxer.mediaMetadata(),
@@ -431,7 +470,8 @@ extension AetherEngine {
         options: LoadOptions = .init()
     ) throws -> SoftwareDecodeProbeResult {
         let demuxer = Demuxer()
-        try demuxer.open(url: url, extraHeaders: options.httpHeaders)
+        try demuxer.open(url: url, extraHeaders: options.httpHeaders,
+                         profile: .playback.withDecryption(options.decryption))
         defer { demuxer.close() }
         return try swDecodeProbeRun(demuxer: demuxer, maxPackets: maxPackets)
     }
@@ -447,7 +487,8 @@ extension AetherEngine {
         options: LoadOptions = .init()
     ) throws -> SoftwareDecodeProbeResult {
         let demuxer = Demuxer()
-        try demuxer.open(reader: DataIOReader(data: data), formatHint: formatHint)
+        try demuxer.open(reader: DataIOReader(data: data), formatHint: formatHint,
+                         profile: .playback.withDecryption(options.decryption))
         defer { demuxer.close() }
         return try swDecodeProbeRun(demuxer: demuxer, maxPackets: maxPackets)
     }
@@ -582,6 +623,14 @@ extension AetherEngine {
         )
     }
 
+    /// Whether the load's track choice prefers a TrueHD Atmos or DTS:X track: only where the spatial
+    /// bridge can run, a VOD session on an OS with the APAC encoder. The loopback route, the software
+    /// host and the audio-only host (AE#781) all render them into a bed; live and older systems would
+    /// decode TrueHD or DTS for its 7.1 bed and no heights, so the default track keeps its place there.
+    nonisolated static func prefersObjectAudio(_ options: LoadOptions) -> Bool {
+        options.objectAudioRendering != .off && ObjectAudioRendering.isAvailable && !options.isLive
+    }
+
     /// Pure, nonisolated, and unit-testable: audio-only path when the host requested it OR a *successful* probe
     /// genuinely found no video stream.
     ///
@@ -707,7 +756,9 @@ extension AetherEngine {
     /// are smaller than `STREAMINFO`'s `max_blocksize` (AE#946, AVPlayer mistimes it), nor a raw FLAC
     /// file (AE#946, AVPlayer seeks it to the wrong place), nor an AAC whose layout lives in a PCE
     /// (AE#1047, the item ends at 0 s), nor a container AVFoundation cannot open (MP2 in Matroska
-    /// failed with "Cannot Open" and a silent clock), nor a session the host asked onto `.software`.
+    /// failed with "Cannot Open" and a silent clock), nor a source on a host that
+    /// `EngineNetwork.proxyConfigurations` covers (AE#1196, AVPlayer fetches a URL itself and takes
+    /// no proxy configuration), nor a session the host asked onto `.software`.
     nonisolated static func audioOnlyUsesAVPlayer(
         codecID: AVCodecID,
         isCustomSource: Bool,
@@ -716,10 +767,12 @@ extension AetherEngine {
         flacSeeksMisplaced: Bool,
         aacLayoutInPCE: Bool = false,
         containerUnreadable: Bool = false,
+        proxied: Bool = false,
         preferred: DecodePath
     ) -> Bool {
         !isCustomSource && avPlayerCanDecodeAudio(codecID) && !flacBlocksTooSmall && !flacFramesMistimed
-            && !flacSeeksMisplaced && !aacLayoutInPCE && !containerUnreadable && preferred != .software
+            && !flacSeeksMisplaced && !aacLayoutInPCE && !containerUnreadable && !proxied
+            && preferred != .software
     }
 
     /// libavformat demuxer names whose files AVFoundation opens itself: QuickTime/MP4/M4A, raw MPEG
@@ -749,11 +802,11 @@ extension AetherEngine {
 
     /// AE#946: how many packets the audio-only dispatch looks through for the first FLAC frame. An
     /// attached cover picture is delivered as a packet ahead of the audio.
-    static let flacFramePeekPacketBudget = 8
+    nonisolated static let flacFramePeekPacketBudget = 8
 
     /// AE#946: the block size of `streamIndex`'s first FLAC frame, peeked without consuming it (the FFmpeg
     /// host reuses this demuxer and reads the same packets). nil when no fixed-blocksize frame turned up.
-    static func firstFLACFrameBlockSize(demuxer: Demuxer, streamIndex: Int32) -> UInt16? {
+    nonisolated static func firstFLACFrameBlockSize(demuxer: Demuxer, streamIndex: Int32) -> UInt16? {
         var blockSize: UInt16?
         try? demuxer.peekPackets(maxPackets: flacFramePeekPacketBudget) { packet in
             guard packet.pointee.stream_index == streamIndex else { return false }
@@ -1029,6 +1082,9 @@ extension AetherEngine {
             return isDTS ? "DTS:X → APAC \(layout.rawValue)" : "\(codec) Atmos → APAC \(layout.rawValue)"
         case .pcmBed(let layout):
             return isDTS ? "DTS:X → PCM \(layout.rawValue)" : "\(codec) Atmos → PCM \(layout.rawValue)"
+        case .binauralBed(let layout):
+            return isDTS ? "DTS:X → binaural (\(layout.rawValue))" : "\(codec) Atmos → binaural (\(layout.rawValue))"
+        case .bitstream(let rate): return "\(codec) → receiver (IEC 61937, \(rate / 1000) kHz)"
         }
     }
 
@@ -1117,8 +1173,12 @@ extension AetherEngine {
     ///   tvOS session parked in SDR, or one on an HDR10-only panel, as Dolby Vision.
     /// - `.hdr10` is the only clamped value taken back. `.sdr` is the clamp being right about a display
     ///   that presents no HDR at all, and `.dolbyVision` is a session that already says so.
-    /// - the item term is what the evidence actually is. Profile 8.1 reports `hvc1` and composes anyway,
-    ///   which nothing in the stack reports, so it keeps `.hdr10`.
+    /// - the evidence is either the item's own sample entry (`dvh1` / `dvhe`, Profile 5) or the engine's
+    ///   own packaging (`servesComposableRecord`: init.mp4 carries the Dolby Vision record). Profile 8.1,
+    ///   and Profile 7 served as 8.1, report `hvc1` with the record beside it and compose all the same
+    ///   (AE#493, measured with Dolby's reference content), so the record is the evidence there. Before
+    ///   Sodalite#268 they kept `.hdr10`, and a Mac badged every streaming-grade DV title HDR10 while
+    ///   other players on the same Mac said Dolby Vision.
     /// - the source term is the engine's own probe agreeing. A probe that did not call the source Dolby
     ///   Vision leaves no RPU to compose, and the disagreement is a packaging fault worth seeing rather
     ///   than a label to publish.
@@ -1128,12 +1188,13 @@ extension AetherEngine {
         publishedFormat: VideoFormat,
         sourceFormat: VideoFormat,
         itemFormat: VideoFormat,
+        servesComposableRecord: Bool,
         perModeCapabilitiesObservable: Bool
     ) -> VideoFormat? {
         guard !perModeCapabilitiesObservable,
               publishedFormat == .hdr10,
               sourceFormat == .dolbyVision,
-              itemFormat == .dolbyVision else { return nil }
+              itemFormat == .dolbyVision || servesComposableRecord else { return nil }
         return .dolbyVision
     }
 
@@ -1306,15 +1367,7 @@ extension AetherEngine {
     /// metadata is the same value spelled as a string). Read for routing: `AV_STEREO3D_FRAMESEQUENCE` on
     /// H.264 means both views ride in one track (#435).
     nonisolated static func stereo3DType(stream: UnsafeMutablePointer<AVStream>) -> AVStereo3DType? {
-        let nb = Int(stream.pointee.codecpar.pointee.nb_coded_side_data)
-        guard nb > 0, let sideData = stream.pointee.codecpar.pointee.coded_side_data else { return nil }
-        for i in 0..<nb {
-            let item = sideData[i]
-            guard item.type == AV_PKT_DATA_STEREO3D, let raw = item.data,
-                  item.size >= MemoryLayout<AVStereo3D>.size else { continue }
-            return raw.withMemoryRebound(to: AVStereo3D.self, capacity: 1) { $0.pointee.type }
-        }
-        return nil
+        StereoVideoSignal.containerStereo(stream.pointee.codecpar)?.type
     }
 
     nonisolated static func detectFrameRate(stream: UnsafeMutablePointer<AVStream>) -> Double? {

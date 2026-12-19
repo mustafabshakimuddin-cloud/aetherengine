@@ -33,6 +33,13 @@ final class FrameDecodeContext: @unchecked Sendable {
     /// Wall-clock budget of one resident or bounded decode. Tests that hold the source on an I/O
     /// gate widen it, so a slow runner cannot turn a deliberate wait into a deadline miss.
     private let residentBudget: Duration
+    /// `LoadOptions.decryption` of the session this extractor reads for (AE#1180). Nil for a host's
+    /// own extractor, which then refuses an encrypted source rather than decode ciphertext.
+    private let decryption: ClearKeyDecryption?
+    /// Keeps the HDR tone-map graph between stills. A context makes its own and frees the graph in
+    /// `close()`; one handed in at init is shared with other contexts and outlives this one.
+    private let toneMapper: HDRToneMapper
+    private let ownsToneMapper: Bool
     /// Owned only during a controlled one-shot extraction. The ordinary URL and
     /// custom-reader paths retain their existing ownership rules.
     private var boundedReader: IOReader?
@@ -51,6 +58,12 @@ final class FrameDecodeContext: @unchecked Sendable {
     /// this the thumbnail draws square-pixel and looks stretched. Defaults 1:1.
     private var streamSAR = AVRational(num: 1, den: 1)
     private(set) var isOpen = false
+    /// Where the last frame-accurate decode left the decoder (AetherPlayer#21). A slow swipe asks for
+    /// one frame after another; re-seeking to the keyframe for each step re-decoded the whole GOP every
+    /// time. Nil whenever the decoder or the demuxer may have moved since.
+    private var forwardPosition: ForwardPosition?
+    /// Test seam: what the last frame-accurate or other decode did with the decoder's position.
+    private(set) var lastForwardStep: ForwardStep = .seek
     /// Coded width times height of the open decoder, 0 while closed. A decoder's memory scales with
     /// it: one VideoToolbox context on 4K HEVC 10-bit holds 100 to 160 MB of reference frames (AE#1059).
     var openDecoderPixelArea: Int {
@@ -125,6 +138,8 @@ final class FrameDecodeContext: @unchecked Sendable {
     /// chunk returns far sooner; this only bounds a genuinely stalled remote source so
     /// a frozen read cannot pin the FrameExtractor's serial decode queue (issue #27).
     static let stillReadDeadlineSeconds: TimeInterval = 8
+    /// The deadline this context arms. Decode-queue only, like every other field the decode reads.
+    var readDeadlineSeconds = stillReadDeadlineSeconds
 
     /// A still requested more than this many seconds past the demuxer's known duration is treated as
     /// out of range and clamped (see `clampSeekSeconds`). The grace absorbs rounding on a last-frame scrub.
@@ -156,7 +171,8 @@ final class FrameDecodeContext: @unchecked Sendable {
     }
 
     init(url: URL, httpHeaders: [String: String], selectTitleID: Int? = nil,
-         allowsHardwareDecode: Bool = false, requestHeaderStore: RequestHeaderStore? = nil) {
+         allowsHardwareDecode: Bool = false, requestHeaderStore: RequestHeaderStore? = nil,
+         decryption: ClearKeyDecryption? = nil) {
         self.url = url
         self.openedHTTPHeaders = httpHeaders
         self.requestHeaderStore = requestHeaderStore
@@ -165,23 +181,30 @@ final class FrameDecodeContext: @unchecked Sendable {
         self.selectTitleID = selectTitleID
         self.allowsHardwareDecode = allowsHardwareDecode
         self.residentBudget = .milliseconds(750)
+        self.decryption = decryption
+        self.toneMapper = HDRToneMapper()
+        self.ownsToneMapper = true
     }
 
-    init(reader: IOReader, formatHint: String?, allowsHardwareDecode: Bool = false,
-         residentBudget: Duration = .milliseconds(750)) {
+    init(reader: IOReader, formatHint: String?, selectTitleID: Int? = nil,
+         allowsHardwareDecode: Bool = false, residentBudget: Duration = .milliseconds(750),
+         decryption: ClearKeyDecryption? = nil, toneMapper: HDRToneMapper? = nil) {
         // Placeholder; unused when reader != nil (openInternal opens the reader).
         self.url = URL(string: "aether-custom://frame-extractor")!
         self.openedHTTPHeaders = [:]
         self.requestHeaderStore = nil
         self.reader = reader
         self.formatHint = formatHint
-        self.selectTitleID = nil
+        self.selectTitleID = selectTitleID
         // DataIOReader is internal and exists for the native segment-cache still path. Recognizing
         // it here keeps both VOD and live FrameExtractor call sites byte-identical and leaves every
         // public custom-reader/network caller on the issue #27 software default. The 2026-09-02
         // device trace measured 30 software context opens in 20 seconds over resident H.264 bytes.
         self.allowsHardwareDecode = allowsHardwareDecode || reader is DataIOReader
         self.residentBudget = residentBudget
+        self.decryption = decryption
+        self.toneMapper = toneMapper ?? HDRToneMapper()
+        self.ownsToneMapper = toneMapper == nil
     }
 
     deinit {
@@ -189,20 +212,62 @@ final class FrameDecodeContext: @unchecked Sendable {
         reader?.close()
     }
 
+    /// An open failure no retry can fix, kept for the life of the context: the source has no video
+    /// stream, no codec parameters, or no decoder for its codec. Every open reads the source's header
+    /// again, over HTTP a new request to the origin, so a scrub that asked again on every request
+    /// re-read a remote source about 1.6 times a second for a whole session, beside playback.
+    private var permanentOpenFailure: FrameDecodeError?
+
+    /// A source failure (no video stream, a codec with no decoder) says something about the source only
+    /// when the stream analysis ran to one of its own limits. `avformat_find_stream_info` returns
+    /// success once any stream has its parameters, even when a read error or a stop ended it, so an
+    /// FLV or MPEG-PS cut after its first audio packets looks like a source without video, and a video
+    /// stream whose codec was still being probed has none. Those become `.streamAnalysisCutShort`, and
+    /// the next request tries again. So does a missing report, which means the analysis did not run.
+    static func sourceFailure(_ failure: FrameDecodeError, probe: ProbeReport?) -> FrameDecodeError {
+        switch probe?.stop {
+        case .resolved, .probesize, .analyzeduration, .eof: failure
+        case .readError, .stopped, .interrupted, nil: .streamAnalysisCutShort
+        }
+    }
+
+    /// The `open failed` line of a still request. A permanent failure was logged once when it was
+    /// kept (`ensureOpen`), so every later request logs it at verbose only.
+    static func logOpenFailure(_ error: any Error) {
+        EngineLog.emit("[FrameExtractor] open failed: \(error)", category: .swPlayback,
+                       level: isPermanentOpenFailure(error) ? .verbose : .info)
+    }
+
+    /// Whether an open that failed with `error` can only fail the same way again on this source.
+    static func isPermanentOpenFailure(_ error: any Error) -> Bool {
+        switch error as? FrameDecodeError {
+        case .noVideoStream, .noCodecParameters, .unsupportedCodec: true
+        case .allocationFailed, .parametersCopyFailed, .decoderOpenFailed, .streamAnalysisCutShort, nil: false
+        }
+    }
+
     /// Open demuxer + decoder if not already open. Throws on failure, leaving the
-    /// context fully closed (no partial state to leak).
+    /// context fully closed (no partial state to leak). After a permanent failure
+    /// (`isPermanentOpenFailure`) it throws that error again without touching the source.
     func ensureOpen(control: ProbeControl? = nil) throws {
         guard !isOpen else { return }
+        if let permanentOpenFailure { throw permanentOpenFailure }
         do {
             try openInternal(control: control)
             isOpen = true
         } catch {
             close()
+            if Self.isPermanentOpenFailure(error), let failure = error as? FrameDecodeError {
+                permanentOpenFailure = failure
+                // Logged once here; later requests rethrow it without a log line (see FrameExtractor).
+                EngineLog.emit("[FrameExtractor] open failed permanently, stills off for this source: \(failure)", category: .swPlayback)
+            }
             throw error
         }
     }
 
     func close() {
+        forwardPosition = nil
         if codecContext != nil {
             avcodec_free_context(&codecContext)
         }
@@ -215,6 +280,7 @@ final class FrameDecodeContext: @unchecked Sendable {
             sws_freeContext(swsContext)
             swsContext = nil
         }
+        if ownsToneMapper { toneMapper.reset() }
         demuxer?.close()
         demuxer = nil
         boundedReader?.close()
@@ -228,6 +294,7 @@ final class FrameDecodeContext: @unchecked Sendable {
 
     private func openInternal(control: ProbeControl?) throws {
         let demuxer = Demuxer()
+        let profile = DemuxerOpenProfile.stillExtraction.withDecryption(decryption)
         demuxer.probeControl = control
         if let control {
             let source: IOReader
@@ -254,21 +321,22 @@ final class FrameDecodeContext: @unchecked Sendable {
             if let http = source as? ProbeHTTPReader { try http.open() }
             try control.check()
             try demuxer.open(reader: counted,
-                             formatHint: formatHint, profile: .stillExtraction,
+                             formatHint: formatHint, profile: profile,
                              selectTitleID: selectTitleID)
             try control.check()
         } else if let reader = reader {
-            try demuxer.open(reader: reader, formatHint: formatHint, profile: .stillExtraction)
+            try demuxer.open(reader: reader, formatHint: formatHint, profile: profile,
+                             selectTitleID: selectTitleID)
         } else {
             try demuxer.open(url: url, extraHeaders: httpHeaders,
-                             profile: DemuxerOpenProfile.stillExtraction.withRequestHeaders(requestHeaderStore),
+                             profile: profile.withRequestHeaders(requestHeaderStore),
                              selectTitleID: selectTitleID)
         }
         self.demuxer = demuxer
 
         let videoIdx = demuxer.videoStreamIndex
         guard videoIdx >= 0, let stream = demuxer.stream(at: videoIdx) else {
-            throw FrameDecodeError.noVideoStream
+            throw Self.sourceFailure(.noVideoStream, probe: demuxer.probeReport)
         }
         videoStreamIndex = videoIdx
         timeBase = stream.pointee.time_base
@@ -296,7 +364,7 @@ final class FrameDecodeContext: @unchecked Sendable {
         isHDR = Self.isHDRTransfer(codecpar.pointee.color_trc)
         isDolbyVisionNoBaseLayer = Self.isDVNoBaseLayer(codecpar: codecpar)
         guard let codec = avcodec_find_decoder(codecpar.pointee.codec_id) else {
-            throw FrameDecodeError.unsupportedCodec
+            throw Self.sourceFailure(.unsupportedCodec, probe: demuxer.probeReport)
         }
         var openedWithHardware = false
         if Self.stillUsesHardware(allows: allowsHardwareDecode, disabled: hardwareDecodeDisabled,
@@ -361,8 +429,10 @@ final class FrameDecodeContext: @unchecked Sendable {
             }
         } catch FFmpegDecoderContext.Failure.allocation {
             throw FrameDecodeError.allocationFailed
-        } catch FFmpegDecoderContext.Failure.parameters {
-            throw FrameDecodeError.noCodecParameters
+        } catch FFmpegDecoderContext.Failure.parameters(let code) {
+            // `avcodec_parameters_to_context` only copies extradata and side data, so it fails on
+            // memory, not on the source: retried, unlike `.noCodecParameters` (a stream that has none).
+            throw FrameDecodeError.parametersCopyFailed(code)
         } catch {
             throw FrameDecodeError.decoderOpenFailed
         }
@@ -394,6 +464,7 @@ final class FrameDecodeContext: @unchecked Sendable {
 
     private func replaceHardwareDecoderWithSoftware(reason: String) -> Bool {
         disableHardwareDecode(reason)
+        forwardPosition = nil
         if codecContext != nil {
             avcodec_free_context(&codecContext)
         }
@@ -451,6 +522,9 @@ final class FrameDecodeContext: @unchecked Sendable {
         // Without the reshaping these planes are IPT, which the standard path would read as YCbCr
         // (the green / magenta still of #103): no still at all, and nothing read or decoded for it.
         guard Self.yieldsStill(dolbyVisionNoBaseLayer: isDolbyVisionNoBaseLayer) else { return nil }
+        // Every exit below leaves the decoder somewhere new; only a frame-accurate success records where.
+        let resume = forwardPosition
+        forwardPosition = nil
 
         // Full reconstruction matters for previews and snapshots; only coarse keyframe
         // thumbnails opt into skipped loop filtering and the codec's inaccurate fast path.
@@ -462,13 +536,11 @@ final class FrameDecodeContext: @unchecked Sendable {
             ctx.pointee.flags2 |= codecFastFlag
         }
 
-        // Bound this decode's HTTP reads so a stalled remote source can't park the
-        // serial decode queue and freeze the scrub preview (issue #27). No-op for
-        // file:// / custom sources. Disarmed on every exit path.
-        demuxer.beginReadDeadline(secondsFromNow: Self.stillReadDeadlineSeconds)
+        // Bound this decode's reads so a stalled source can't park the serial decode queue and
+        // freeze the scrub preview (issue #27). Covers HTTP sources and custom readers
+        // (`CustomIOReaderBridge`), not file:// inputs. Disarmed on every exit path.
+        demuxer.beginReadDeadline(secondsFromNow: readDeadlineSeconds)
         defer { demuxer.endReadDeadline() }
-
-        avcodec_flush_buffers(ctx)
 
         // AVDISCARD_DEFAULT for both modes. AVDISCARD_NONKEY breaks streams whose seek
         // lands mid-GOP past a sparse keyframe (every packet discarded -> EAGAIN, nil frame);
@@ -496,12 +568,34 @@ final class FrameDecodeContext: @unchecked Sendable {
         if let residentTarget, mode == .snapshot {
             guard let start = presentationStartSeconds, abs(residentTarget - start) <= 12 else { return nil }
         }
-        demuxer.seek(to: residentTarget == nil ? seekSeconds : 0)
-
         // A resident frame is compared on its source PTS axis, including any nonzero segment origin.
         // A target the stream's own time base cannot hold is no position in it (audit BIT-105).
         let targetSeconds = residentTarget ?? seekSeconds
         guard var targetPTS = Demuxer.ticks(forSeconds: targetSeconds, timeBase: timeBase) else { return nil }
+
+        let step: ForwardStep
+        if let resume, mode.isFrameAccurate, resume.mode == mode, residentTarget == nil,
+           offsetSeconds == nil, seekSeconds == seconds,
+           let window = Demuxer.ticks(forSeconds: Self.forwardContinuationWindowSeconds, timeBase: timeBase) {
+            step = Self.forwardStep(targetPTS: targetPTS, lastPTS: resume.lastPTS,
+                                    previousPTS: resume.previousPTS, windowTicks: window,
+                                    sameSize: resume.targetWidth == targetWidth && resume.maxSize == maxSize)
+        } else {
+            step = .seek
+        }
+        lastForwardStep = step
+        if step == .repeatLast, let resume {
+            forwardPosition = resume
+            reportDecodedTime?(resume.lastSeconds)
+            return resume.image
+        }
+        var previousReceivedPTS: Int64?
+        if step == .resume, let resume {
+            previousReceivedPTS = resume.lastPTS
+        } else {
+            avcodec_flush_buffers(ctx)
+            demuxer.seek(to: residentTarget == nil ? seekSeconds : 0)
+        }
         // AE#711 follow-up: a target measured from the first frame decoded rather than on the stream's
         // axis, for a cache segment whose fMP4 tfdt may be absolute or zero-based (after a producer
         // restart). Fixed on the first frame that carries a PTS.
@@ -570,8 +664,8 @@ final class FrameDecodeContext: @unchecked Sendable {
             }
             #endif
             if isHDR {
-                var toned = HDRToneMapper.toneMap(frame: f, targetWidth: width, timeBase: timeBase,
-                                                 sar: sar, highQuality: mode.isFrameAccurate)
+                var toned = toneMapper.toneMap(frame: f, targetWidth: width, timeBase: timeBase,
+                                               sar: sar, highQuality: mode.isFrameAccurate)
                 if toned != nil {
                     defer { av_frame_free(&toned) }
                     if let img = Self.cgImageFromRGBAFrame(toned!) { return img }
@@ -585,33 +679,60 @@ final class FrameDecodeContext: @unchecked Sendable {
         // context is frame-threaded, so the last GOP's frames only emit after the flush. Without
         // this, a snapshot/thumbnail targeting the final frames returned nil (blank preview).
         var draining = false
+        // A decode returns as soon as it has its frame, so the decoder can still hold frames, and a packet
+        // parked in its input slot that makes the next send answer EAGAIN (HEVC's output queue, dav1d,
+        // frame threads). A resumed decode takes those frames first; a refused packet is kept and sent
+        // again after a receive, never dropped.
+        var receiveFirst = step == .resume
+        var refusedPacket: UnsafeMutablePointer<AVPacket>?
+        defer {
+            if let packet = refusedPacket {
+                av_packet_unref(packet)
+                av_packet_free_safe(packet)
+            }
+        }
         while true {
             if isCancelled() { return nil }
             if residentTarget != nil || bounded, (ContinuousClock.now >= deadline || packetCount >= 900) { return nil }
 
-            if !draining {
-                let packetOrNil: UnsafeMutablePointer<AVPacket>?
-                do {
-                    packetOrNil = try demuxer.readPacket()
-                } catch {
-                    return nil
+            if receiveFirst {
+                receiveFirst = false
+            } else if !draining {
+                let packet: UnsafeMutablePointer<AVPacket>
+                let isRetry = refusedPacket != nil
+                if let refused = refusedPacket {
+                    packet = refused
+                    refusedPacket = nil
+                } else {
+                    let packetOrNil: UnsafeMutablePointer<AVPacket>?
+                    do {
+                        packetOrNil = try demuxer.readPacket()
+                    } catch {
+                        return nil
+                    }
+                    guard let read = packetOrNil else {
+                        avcodec_send_packet(ctx, nil)
+                        draining = true
+                        continue
+                    }
+                    packetCount += 1
+                    if read.pointee.stream_index != videoStreamIndex {
+                        av_packet_unref(read)
+                        av_packet_free_safe(read)
+                        continue
+                    }
+                    packet = read
                 }
-                guard let packet = packetOrNil else {
-                    avcodec_send_packet(ctx, nil)
-                    draining = true
-                    continue
-                }
-                packetCount += 1
-                if packet.pointee.stream_index != videoStreamIndex {
+                let sendRet = avcodec_send_packet(ctx, packet)
+                // A decoder that refuses the same packet again after a receive is not going to take it:
+                // drop it as before rather than spin.
+                if sendRet == FFmpegErr.eagain, !isRetry {
+                    refusedPacket = packet
+                } else {
                     av_packet_unref(packet)
                     av_packet_free_safe(packet)
-                    continue
+                    guard sendRet >= 0 else { continue }
                 }
-                // Receive loop below drains before each send, so send-side EAGAIN cannot occur here.
-                let sendRet = avcodec_send_packet(ctx, packet)
-                av_packet_unref(packet)
-                av_packet_free_safe(packet)
-                guard sendRet >= 0 else { continue }
             }
 
             while true {
@@ -639,6 +760,7 @@ final class FrameDecodeContext: @unchecked Sendable {
                     offsetTicks = nil
                 }
                 if !mode.accepts(framePTS: f.pointee.pts, targetPTS: targetPTS) {
+                    if f.pointee.pts != Int64.min { previousReceivedPTS = f.pointee.pts }
                     continue
                 }
 
@@ -671,10 +793,56 @@ final class FrameDecodeContext: @unchecked Sendable {
                 }
                 let decodedPTS = f.pointee.pts == Int64.min ? nil
                     : Optional(Double(f.pointee.pts) * Double(timeBase.num) / Double(timeBase.den))
-                reportDecodedTime?(decodedPTS.flatMap { $0.isFinite ? $0 : nil })
+                let decodedSeconds = decodedPTS.flatMap { $0.isFinite ? $0 : nil }
+                // A packet still held here was read but never reached the decoder: resuming would skip it.
+                if let image, mode.isFrameAccurate, !draining, refusedPacket == nil, residentTarget == nil,
+                   offsetSeconds == nil, f.pointee.pts != Int64.min {
+                    forwardPosition = ForwardPosition(
+                        mode: mode, lastPTS: f.pointee.pts, previousPTS: previousReceivedPTS,
+                        lastSeconds: decodedSeconds, image: image, targetWidth: targetWidth, maxSize: maxSize)
+                }
+                reportDecodedTime?(decodedSeconds)
                 return image
             }
         }
+    }
+
+    struct ForwardPosition {
+        let mode: FrameMode
+        /// PTS of the frame handed out last, in stream ticks.
+        let lastPTS: Int64
+        /// PTS of the frame decoded just before it, when this decode saw one.
+        let previousPTS: Int64?
+        let lastSeconds: Double?
+        let image: CGImage
+        let targetWidth: Int
+        let maxSize: CGSize?
+    }
+
+    enum ForwardStep: Equatable {
+        /// Flush and seek to the keyframe before the target, as every still did before.
+        case seek
+        /// Keep decoding from where the last still stopped.
+        case resume
+        /// The target falls on the frame handed out last.
+        case repeatLast
+    }
+
+    /// How far ahead of the last frame a still keeps decoding instead of seeking. Two seconds is about one
+    /// GOP for most files; past it the keyframe seek is usually the shorter way.
+    static let forwardContinuationWindowSeconds: Double = 2
+
+    /// Whether a frame-accurate still can start from where the previous one left the decoder.
+    /// Backwards always seeks: the frames before the last one are gone from the decoder.
+    static func forwardStep(targetPTS: Int64, lastPTS: Int64, previousPTS: Int64?,
+                            windowTicks: Int64, sameSize: Bool) -> ForwardStep {
+        if targetPTS <= lastPTS {
+            guard let previousPTS, targetPTS > previousPTS, sameSize else { return .seek }
+            return .repeatLast
+        }
+        let (distance, overflow) = targetPTS.subtractingReportingOverflow(lastPTS)
+        guard !overflow, distance <= windowTicks else { return .seek }
+        return .resume
     }
 
     /// Output pixel displayDimensions for a target display width, applying source SAR
@@ -715,7 +883,7 @@ final class FrameDecodeContext: @unchecked Sendable {
         guard w > 0, h > 0, let src = frame.pointee.data.0 else { return nil }
         let srcStride = Int(frame.pointee.linesize.0)
         let dstStride = w * 4
-        var rgba = [UInt8](repeating: 0, count: dstStride * h)
+        var rgba = Data(count: dstStride * h)
         rgba.withUnsafeMutableBytes { dst in
             for row in 0..<h {
                 memcpy(dst.baseAddress!.advanced(by: row * dstStride),
@@ -723,8 +891,7 @@ final class FrameDecodeContext: @unchecked Sendable {
                        dstStride)
             }
         }
-        let data = Data(rgba)
-        guard let provider = CGDataProvider(data: data as CFData),
+        guard let provider = CGDataProvider(data: rgba as CFData),
               let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
         let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue)
         return CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32,
@@ -805,12 +972,15 @@ final class FrameDecodeContext: @unchecked Sendable {
             coefficients, 1, 0, 1 << 16, 1 << 16)
 
         let bytesPerRow = dstW * 4
-        var rgba = [UInt8](repeating: 0, count: bytesPerRow * dstH)
+        // AE#1257: sws writes into the Data the image keeps. An array copied into Data afterwards
+        // held the still twice, and a 4K live session under memory pressure trapped on that copy.
+        var rgba = Data(count: bytesPerRow * dstH)
 
-        let ok: Bool = rgba.withUnsafeMutableBufferPointer { dstBuf -> Bool in
+        let ok: Bool = rgba.withUnsafeMutableBytes { raw -> Bool in
+            let dstBase = raw.bindMemory(to: UInt8.self).baseAddress
             var dstData: (UnsafeMutablePointer<UInt8>?, UnsafeMutablePointer<UInt8>?, UnsafeMutablePointer<UInt8>?, UnsafeMutablePointer<UInt8>?,
                           UnsafeMutablePointer<UInt8>?, UnsafeMutablePointer<UInt8>?, UnsafeMutablePointer<UInt8>?, UnsafeMutablePointer<UInt8>?)
-                = (dstBuf.baseAddress, nil, nil, nil, nil, nil, nil, nil)
+                = (dstBase, nil, nil, nil, nil, nil, nil, nil)
             var dstLinesize: (Int32, Int32, Int32, Int32, Int32, Int32, Int32, Int32)
                 = (Int32(bytesPerRow), 0, 0, 0, 0, 0, 0, 0)
 
@@ -838,8 +1008,7 @@ final class FrameDecodeContext: @unchecked Sendable {
         }
         guard ok else { return nil }
 
-        let data = Data(rgba)
-        guard let provider = CGDataProvider(data: data as CFData),
+        guard let provider = CGDataProvider(data: rgba as CFData),
               let colorSpace = ColorAttachments.colorSpace(for: ColorAttachments.presented(description))
                 ?? CGColorSpace(name: CGColorSpace.sRGB) else {
             return nil
@@ -860,7 +1029,11 @@ enum FrameDecodeError: Error, CustomStringConvertible, LocalizedError {
     case noCodecParameters
     case unsupportedCodec
     case allocationFailed
+    case parametersCopyFailed(Int32)
     case decoderOpenFailed
+    /// No video stream, or no decoder for it, after a read error or a stop cut the stream analysis
+    /// short. Retried, unlike `.noVideoStream` and `.unsupportedCodec`.
+    case streamAnalysisCutShort
 
     var description: String {
         switch self {
@@ -868,7 +1041,9 @@ enum FrameDecodeError: Error, CustomStringConvertible, LocalizedError {
         case .noCodecParameters: "FrameDecode: video stream has no codec parameters"
         case .unsupportedCodec: "FrameDecode: no decoder for the video codec"
         case .allocationFailed: "FrameDecode: avcodec_alloc_context3 failed"
+        case .parametersCopyFailed(let code): "FrameDecode: avcodec_parameters_to_context failed (\(code))"
         case .decoderOpenFailed: "FrameDecode: decoder open failed"
+        case .streamAnalysisCutShort: "FrameDecode: no usable video stream before the stream analysis was cut short"
         }
     }
 

@@ -1,5 +1,8 @@
 import Darwin
 import Foundation
+#if os(iOS)
+import UIKit
+#endif
 
 // MARK: - Segment Provider Protocol
 
@@ -54,6 +57,11 @@ protocol HLSSegmentProvider: AnyObject {
 
     var playlistType: HLSPlaylistType { get }
 
+    /// Every segment opens on a random-access point at the boundary its EXTINF names, so a VOD media
+    /// playlist may declare `EXT-X-INDEPENDENT-SEGMENTS` (AE#1128). Only a keyframe-aligned plan
+    /// promises that: a uniform stride (no usable index) opens a segment up to a GOP after its boundary.
+    var segmentsStartOnRandomAccess: Bool { get }
+
     /// Live cut-target seconds; playlist builder uses it as a TARGETDURATION floor so the first manifest (before seg0) doesn't yield TD=1 and -12888 on high-bitrate sources. Nil for VOD/EVENT.
     var liveTargetSegmentDuration: Double? { get }
 
@@ -71,10 +79,15 @@ protocol HLSSegmentProvider: AnyObject {
     func liveTargetDurationSeconds(maxSegmentDuration: Double, generation: Int) -> Int
 
     /// #316: a master to serve VERBATIM instead of building one from the metadata below. The remote-HLS
-    /// subtitle proxy fills this with the origin's own master, rewritten to absolute URIs plus the
+    /// stand-in fills this with the origin's own master, rewritten to absolute URIs plus the
     /// injected SUBTITLES renditions: its variants live at the origin, so there is nothing here to
     /// describe them with. Nil on every producer-backed provider, which builds its master as before.
     var staticMasterPlaylistBody: String? { get }
+
+    /// AE#1122: the origin variant playlist the remote-HLS proxy already fetched, served VERBATIM at
+    /// `/origin_variant.m3u8`. Its URIs are absolute, so the media still comes from the origin. May block
+    /// the connection thread on a resume (`RemoteHLSResumeWarm.Gate`); `userAgent` is the requester's.
+    func servedVariantPlaylist(userAgent: String?) -> String?
 
     /// Master-playlist metadata. When masterCodecs is non-nil the server publishes master.m3u8; nil means media-playlist-only.
     var masterCodecs: String? { get }
@@ -126,8 +139,9 @@ protocol HLSSegmentProvider: AnyObject {
     /// playlist one segment per video segment, so the embedded reader (parked ~90s ahead of the playhead)
     /// has the cues for a segment in the store by the time AVPlayer fetches it.
     func nativeSubtitleVTT(ordinal: Int, segmentIndex: Int) -> String?
-    /// AE#1052: true while `ordinal` is a menu marker, served empty on purpose.
-    func nativeSubtitleServesSilently(ordinal: Int) -> Bool
+    /// AE#1052: true while `ordinal` is served empty on purpose (a menu marker, or a bitmap rendition
+    /// nothing fills), so an empty segment from it is no defect.
+    func nativeSubtitleServesEmptyByDesign(ordinal: Int) -> Bool
 
     /// AE#682: true when this session lists an I-frame rendition in its master. The two calls below
     /// answer `iframe_init.mp4` and `iframe{N}.mp4`; both may block on a source read.
@@ -135,7 +149,8 @@ protocol HLSSegmentProvider: AnyObject {
     /// What the rendition carries; nil reads as `.keyframes`.
     var iFrameRenditionFormat: IFrameRenditionFormat? { get }
     func iFrameInitSegment() -> Data?
-    func iFrameSegment(at index: Int) -> Data?
+    /// `isAbandoned` turns true once the client closed the connection that asked.
+    func iFrameSegment(at index: Int, isAbandoned: @escaping () -> Bool) -> Data?
 
     /// Atomic snapshot at the top of each playlist build. discontinuitySequence = EXT-X-DISCONTINUITY-tagged segments that slid out of the window (RFC 8216 §6.2.2 requires incrementing it; omission slips AVPlayer's discontinuity tracking one window per boundary). firstVisible in the same snapshot: a separate lock acquisition let a concurrent slide produce MEDIA-SEQUENCE newer than the count.
     func notePlaylistBuild() -> (visibleCount: Int, firstVisible: Int, refreshCounter: Int, endlistAdded: Bool, discontinuitySequence: Int)
@@ -183,6 +198,7 @@ protocol HLSSegmentProvider: AnyObject {
 }
 
 extension HLSSegmentProvider {
+    var segmentsStartOnRandomAccess: Bool { false }
     var livePlaylistGeneration: Int { 0 }
     func livePlaylistEndIndex(generation: Int) -> Int? { nil }
     func liveTargetDurationSeconds(maxSegmentDuration: Double, generation: Int) -> Int {
@@ -198,6 +214,7 @@ extension HLSSegmentProvider {
     func didServeMediaSegment(index: Int, delivered: Bool) {}
     func didDeliverProgressiveChunk(index: Int) {}
     var staticMasterPlaylistBody: String? { nil }
+    func servedVariantPlaylist(userAgent: String?) -> String? { nil }
     var firstVisibleSegmentIndex: Int { 0 }
     func segmentIsDiscontinuous(at index: Int) -> Bool { false }
     func initVersionID(forSegment index: Int) -> Int { 0 }
@@ -220,11 +237,12 @@ extension HLSSegmentProvider {
     var nativeSubtitleDefaultOrdinal: Int { 0 }
     var nativeSubtitleWholeProgram: Bool { false }
     func nativeSubtitleVTT(ordinal: Int, segmentIndex: Int) -> String? { nil }
-    func nativeSubtitleServesSilently(ordinal: Int) -> Bool { false }
+    func nativeSubtitleServesEmptyByDesign(ordinal: Int) -> Bool { false }
     var iFrameRenditionServed: Bool { false }
     var iFrameRenditionFormat: IFrameRenditionFormat? { nil }
     func iFrameInitSegment() -> Data? { nil }
-    func iFrameSegment(at index: Int) -> Data? { nil }
+    func iFrameSegment(at index: Int, isAbandoned: @escaping () -> Bool) -> Data? { nil }
+    func iFrameSegment(at index: Int) -> Data? { iFrameSegment(at: index, isAbandoned: { false }) }
     var liveTargetSegmentDuration: Double? { nil }
     var liveRejoinStart: (segmentIndex: Int, secondsIntoSegment: Double)? { nil }
     func noteServedLiveRejoinPlacement(timeOffset: Double, firstVisible: Int) {}
@@ -415,6 +433,14 @@ final class HLSLocalServer: @unchecked Sendable {
         return URL(string: "http://127.0.0.1:\(port)/\(pathToken)/\(livePlaylistPrefix)master_hdr.m3u8")
     }
 
+    /// AE#1143: whether the primary master names DV in SUPPLEMENTAL-CODECS, the one thing the reduced
+    /// master drops. Without it the two masters offer the panel the same variant.
+    var masterCarriesSupplementalCodecs: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return provider?.masterSupplementalCodecs != nil
+    }
+
     /// Numeric address of the peer on an accepted connection, or nil if the socket is already gone (#227 diag).
     static func peerAddress(of fd: Int32) -> String? {
         var storage = sockaddr_storage()
@@ -473,6 +499,13 @@ final class HLSLocalServer: @unchecked Sendable {
     /// Bumped by every start and stop, so an accept loop from an earlier start exits even when a
     /// later start has cleared `shouldStop` again.
     private var listenGeneration: UInt64 = 0
+    /// AE#1217: the accept loop of the current generation lost its listener without a stop. iOS
+    /// reclaims the sockets of an app it suspends, and the loop then exits on EBADF while `port` and
+    /// every URL still describe a live server. `ensureListening()` binds the same port again.
+    private var listenerLost = false
+    /// Every running server checks its own listener when the app comes back, the remote-HLS stand-in
+    /// and the origin relay included, which no engine hook reaches (AE#1217 review).
+    private var foregroundObserver: NSObjectProtocol?
     private var clientFds = Set<Int32>()
 
     /// Audit SUB-107: whether `pathToken` is registered with the log redactor. The token is the
@@ -533,6 +566,83 @@ final class HLSLocalServer: @unchecked Sendable {
         stateLock.lock()
         defer { stateLock.unlock() }
         return servedMediaBytes
+    }
+
+    /// AE#1150: init and media segment requests from an AirPlay receiver, meaning a peer that is
+    /// neither loopback nor one of this device's own addresses. `servedMediaBytes` cannot answer
+    /// "did the receiver start": the sender's own player fetches from this server over the LAN
+    /// address too (field log: the iPhone pulled `init.mp4` and `seg52.mp4` from its own LAN IP while
+    /// the receiver refused the master), and a session that played locally before the hop has served
+    /// segments long ago. A count, so the watchdog can compare against the moment it was armed.
+    private var receiverMediaRequests = 0
+    var receiverMediaRequestCount: Int {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return receiverMediaRequests
+    }
+
+    /// Media serves that are waiting on the producer, by socket. A stall with one of these open is
+    /// AVPlayer waiting on us, not a consumer whose loader died, so the stall watchdog holds its
+    /// escalation while one is open and its client still reads (`hasWaitingMediaServe`).
+    private var waitingMediaServeFds = Set<Int32>()
+
+    private func beginWaitingMediaServe(_ fd: Int32) {
+        stateLock.lock(); waitingMediaServeFds.insert(fd); stateLock.unlock()
+    }
+
+    private func endWaitingMediaServe(_ fd: Int32) {
+        stateLock.lock(); waitingMediaServeFds.remove(fd); stateLock.unlock()
+    }
+
+    /// True while a media segment request waits on the producer and its client has not closed the
+    /// connection. The fds are peeked under the lock, which is safe because a serve leaves the set
+    /// before its handler closes the socket, so no fd here can be reused by another connection.
+    var hasWaitingMediaServe: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return waitingMediaServeFds.contains { !Self.peerHasClosed($0) }
+    }
+
+    private func noteMediaRequest(peer: String?) {
+        stateLock.lock(); servedMediaBytes = true; stateLock.unlock()
+        guard let peer, Self.isReceiverPeer(peer, ownAddresses: Self.ownIPAddresses()) else { return }
+        stateLock.lock(); receiverMediaRequests += 1; stateLock.unlock()
+    }
+
+    /// Whether a peer is another device: not loopback, not one of `ownAddresses` (AE#1150). The
+    /// addresses are read only for a peer that is not loopback, so local playback walks no interfaces.
+    static func isReceiverPeer(_ peer: String, ownAddresses: @autoclosure () -> Set<String>) -> Bool {
+        let bare = bareAddress(peer)
+        if bare.hasPrefix("127.") || bare == "::1" { return false }
+        return !ownAddresses().contains(bare)
+    }
+
+    /// The address without an IPv6 zone and without the IPv4-mapped prefix, so both sides compare.
+    static func bareAddress(_ address: String) -> String {
+        var bare = address.lowercased()
+        if let zone = bare.firstIndex(of: "%") { bare = String(bare[..<zone]) }
+        if bare.hasPrefix("::ffff:"), bare.contains(".") { bare = String(bare.dropFirst("::ffff:".count)) }
+        return bare
+    }
+
+    /// Every address on this device's interfaces, read at the moment of the call (AE#1150). Read per
+    /// request rather than cached, since the device can join another network mid-session.
+    static func ownIPAddresses() -> Set<String> {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return [] }
+        defer { freeifaddrs(ifaddr) }
+        var addresses: Set<String> = []
+        for ptr in sequence(first: first, next: { $0.pointee.ifa_next }) {
+            guard let sa = ptr.pointee.ifa_addr,
+                  sa.pointee.sa_family == UInt8(AF_INET) || sa.pointee.sa_family == UInt8(AF_INET6) else { continue }
+            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            guard getnameinfo(sa, socklen_t(sa.pointee.sa_len), &host, socklen_t(host.count),
+                              nil, 0, NI_NUMERICHOST) == 0 else { continue }
+            let terminator = host.firstIndex(of: 0) ?? host.endIndex
+            addresses.insert(bareAddress(String(decoding: host[..<terminator].map { UInt8(bitPattern: $0) },
+                                                as: UTF8.self)))
+        }
+        return addresses
     }
 
     /// AE#682: how long `iframe.m3u8` waits for the first media segment request when the rendition is
@@ -657,6 +767,29 @@ final class HLSLocalServer: @unchecked Sendable {
     // MARK: - Lifecycle
 
     func start() throws {
+        try bindAndListen(port: 0, rebindGeneration: nil)
+        #if os(iOS)
+        let observer = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.ensureListening()
+        }
+        stateLock.lock()
+        let previous = foregroundObserver
+        foregroundObserver = observer
+        stateLock.unlock()
+        if let previous { NotificationCenter.default.removeObserver(previous) }
+        #endif
+    }
+
+    /// `port` 0 lets the kernel pick one; a rebind after a reclaimed listener asks for the old one, so
+    /// the URLs AVPlayer and a receiver already hold stay valid.
+    ///
+    /// `rebindGeneration` is the generation `ensureListening()` retired the lost listener at. The new
+    /// listener is committed only while it is still current: a `stop()` that landed while the socket
+    /// was being bound moved it, and that stop wins (AE#1217 review). Otherwise the rebind undid the
+    /// stop and left a listener on 0.0.0.0 that nobody would ever close.
+    private func bindAndListen(port requestedPort: UInt16, rebindGeneration: UInt64?) throws {
         // SOCK_STREAM = TCP, IPPROTO_TCP = 6.
         let fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
         guard fd >= 0 else {
@@ -677,7 +810,7 @@ final class HLSLocalServer: @unchecked Sendable {
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = 0 // kernel picks ephemeral
+        addr.sin_port = requestedPort.bigEndian // 0: kernel picks ephemeral
         // Bind all interfaces (not just loopback) so an AirPlay receiver can reach the stream over the LAN
         // via the device's WiFi IP (#86, DrHurt). Local playback still uses 127.0.0.1; the URL host is only
         // swapped to the LAN IP while external playback is active. Ephemeral port, serves the current stream only.
@@ -721,9 +854,15 @@ final class HLSLocalServer: @unchecked Sendable {
         let assignedPort = UInt16(bigEndian: actual.sin_port)
 
         stateLock.lock()
+        if let rebindGeneration, shouldStop || listenGeneration != rebindGeneration {
+            stateLock.unlock()
+            close(fd)
+            throw HLSLocalServerError.stoppedDuringRebind
+        }
         listenFd = fd
         port = assignedPort
         shouldStop = false
+        listenerLost = false
         listenGeneration &+= 1
         let generation = listenGeneration
         if !tokenRegistered {
@@ -743,8 +882,92 @@ final class HLSLocalServer: @unchecked Sendable {
         accepter.start()
     }
 
+    /// AE#1217: true when the server listens, after binding its port again if iOS reclaimed the
+    /// listener while the app was suspended. False when it was stopped, never started, or the old port
+    /// could not be bound again; the caller then needs a new session. Cheap when nothing was lost.
+    @discardableResult
+    func ensureListening() -> Bool {
+        stateLock.lock()
+        if shouldStop || port == 0 { stateLock.unlock(); return false }
+        // Probed under the lock: the accept loop marks the loss under it before it closes the fd, so the
+        // number cannot belong to another socket while it is read here.
+        let lost = listenerLost || !Self.stillBound(listenFd, port: port)
+        let oldPort = port
+        if lost {
+            listenerLost = true
+            // The old loop leaves at its next generation check and closes its own fd.
+            listenGeneration &+= 1
+            listenFd = -1
+        }
+        let rebindGeneration = listenGeneration
+        stateLock.unlock()
+        guard lost else { return true }
+        do {
+            try bindAndListen(port: oldPort, rebindGeneration: rebindGeneration)
+            EngineLog.emit("[HLSLocalServer] listener was reclaimed; listening on port \(oldPort) again",
+                           category: .hlsServer)
+            return true
+        } catch HLSLocalServerError.stoppedDuringRebind {
+            return false
+        } catch {
+            stateLock.lock()
+            if listenGeneration == rebindGeneration { port = 0 }
+            stateLock.unlock()
+            EngineLog.emit("[HLSLocalServer] listener was reclaimed and port \(oldPort) could not be bound "
+                           + "again (\(error)); the session needs a new server", category: .hlsServer)
+            return false
+        }
+    }
+
+    /// Whether `fd` is still the socket bound to `port`. A reclaimed socket fails every socket call with
+    /// EBADF (TN2277). `SO_ACCEPTCONN` would be the direct question, but Darwin answers it with
+    /// ENOPROTOOPT for every socket, live ones included.
+    static func stillBound(_ fd: Int32, port: UInt16) -> Bool {
+        guard fd >= 0 else { return false }
+        var address = sockaddr_in()
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let result = withUnsafeMutablePointer(to: &address) { ptr -> Int32 in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &length) }
+        }
+        return result == 0 && address.sin_family == sa_family_t(AF_INET)
+            && UInt16(bigEndian: address.sin_port) == port
+    }
+
+    private func currentPort() -> UInt16 {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return port
+    }
+
+    /// The accept loop's exit without a stop: noted so `ensureListening()` rebinds.
+    private func noteListenerLost(generation: UInt64, errno err: Int32) {
+        stateLock.lock()
+        let current = !shouldStop && listenGeneration == generation
+        if current { listenerLost = true }
+        let lostPort = port
+        stateLock.unlock()
+        guard current else { return }
+        EngineLog.emit("[HLSLocalServer] listener on port \(lostPort) lost (errno=\(err)); rebinding at the next "
+                       + "request for the server", category: .hlsServer)
+    }
+
+    #if DEBUG
+    /// TEST-ONLY: close the listener behind the accept loop, as iOS does to a suspended app.
+    func reclaimListenerForTesting() {
+        stateLock.lock()
+        let fd = listenFd
+        stateLock.unlock()
+        // The number stays allocated but no longer names the listening socket, which closes and frees
+        // the port: what a reclaimed listener looks like from here.
+        guard fd >= 0 else { return }
+        let null = open("/dev/null", O_RDONLY)
+        if null >= 0 { _ = dup2(null, fd); close(null) }
+    }
+    #endif
+
     func stop() {
         stateLock.lock()
+        let observer = foregroundObserver
+        foregroundObserver = nil
         shouldStop = true
         listenFd = -1
         listenGeneration &+= 1
@@ -764,6 +987,7 @@ final class HLSLocalServer: @unchecked Sendable {
         let unregisterToken = tokenRegistered
         tokenRegistered = false
         stateLock.unlock()
+        if let observer { NotificationCenter.default.removeObserver(observer) }
         // Last, so a line still in flight from a connection being shut down is redacted too; the
         // token opens nothing once the listener is gone.
         defer { if unregisterToken { LogRedaction.unregister(pathToken) } }
@@ -792,7 +1016,9 @@ final class HLSLocalServer: @unchecked Sendable {
             let ready = poll(&pfd, 1, Self.acceptPollMilliseconds)
             if ready == 0 { continue }
             if ready < 0 {
-                if errno == EINTR { continue }
+                let err = errno
+                if err == EINTR { continue }
+                noteListenerLost(generation: generation, errno: err)
                 return
             }
 
@@ -806,6 +1032,12 @@ final class HLSLocalServer: @unchecked Sendable {
             if clientFd < 0 {
                 let err = errno
                 if err == EBADF || err == EINVAL {
+                    noteListenerLost(generation: generation, errno: err)
+                    return
+                }
+                // A reclaimed listener can keep polling ready and answer ECONNABORTED forever.
+                if err == ECONNABORTED, !Self.stillBound(fd, port: currentPort()) {
+                    noteListenerLost(generation: generation, errno: err)
                     return
                 }
                 // EINTR / EAGAIN: spurious wakeup, retry. ECONNABORTED:
@@ -835,6 +1067,12 @@ final class HLSLocalServer: @unchecked Sendable {
             // closed-peer send still raises SIGPIPE on iOS.
             var on: Int32 = 1
             _ = setsockopt(clientFd, SOL_SOCKET, SO_NOSIGPIPE, &on,
+                           socklen_t(MemoryLayout<Int32>.size))
+            // A chunked serve is three sends per chunk (size line, bytes, CRLF). With Nagle on, the
+            // small ones wait for the ACK of the one before, which the client delays. No SO_SNDTIMEO
+            // here: `writeAll` treats every error but EINTR as fatal, and AVPlayer stops reading for
+            // as long as its buffer is full, so a send timeout would cut healthy paused connections.
+            _ = setsockopt(clientFd, IPPROTO_TCP, TCP_NODELAY, &on,
                            socklen_t(MemoryLayout<Int32>.size))
             let acceptedAt = Self.uptimeSeconds()
 
@@ -886,6 +1124,34 @@ final class HLSLocalServer: @unchecked Sendable {
 
     // MARK: - Per-connection handler
 
+    /// Per-connection reusable buffers and socket-option state. Allocated once per keep-alive
+    /// worker thread and freed when the connection closes.
+    private final class ConnectionBuffers {
+        static let requestReadChunkSize = 4096
+        static let fileStreamChunkSize = 256 * 1024
+
+        let requestChunk: UnsafeMutablePointer<UInt8>
+        private var _fileStreamBuffer: UnsafeMutablePointer<UInt8>?
+        var lastReceiveTimeoutSec: Int = -1
+        var lastReceiveTimeoutUsec: Int32 = -1
+
+        init() {
+            self.requestChunk = UnsafeMutablePointer<UInt8>.allocate(capacity: Self.requestReadChunkSize)
+        }
+
+        func fileStreamBuffer() -> UnsafeMutablePointer<UInt8> {
+            if let existing = _fileStreamBuffer { return existing }
+            let fresh = UnsafeMutablePointer<UInt8>.allocate(capacity: Self.fileStreamChunkSize)
+            _fileStreamBuffer = fresh
+            return fresh
+        }
+
+        deinit {
+            requestChunk.deallocate()
+            _fileStreamBuffer?.deallocate()
+        }
+    }
+
     private func handleConnection(_ fd: Int32, acceptedAt: TimeInterval) {
         defer {
             stateLock.lock()
@@ -899,6 +1165,7 @@ final class HLSLocalServer: @unchecked Sendable {
         // HTTP/1.1 keep-alive loop: AVPlayer reuses connections across segment fetches. Connection:close per-request tried 2026-05-20; Instruments showed it shifted the leak from libnetwork into a 570 MiB Malloc heap bucket instead (strictly worse; reverted).
         // Every request that comes back true passed the session token check in `processRequest`,
         // so after the first one the connection has shown it was handed a URL by this engine.
+        let buffers = ConnectionBuffers()
         var authenticated = false
         while true {
             stateLock.lock()
@@ -909,8 +1176,8 @@ final class HLSLocalServer: @unchecked Sendable {
                 ? Self.uptimeSeconds() + Self.keepAliveIdleSeconds
                 : acceptedAt + unauthenticatedHeadDeadline
             guard let request = readHTTPRequest(
-                fd, firstByteDeadline: firstByteDeadline, authenticated: authenticated) else { return }
-            guard processRequest(request, on: fd, authenticated: authenticated) else { return }
+                fd, firstByteDeadline: firstByteDeadline, authenticated: authenticated, buffers: buffers) else { return }
+            guard processRequest(request, on: fd, authenticated: authenticated, buffers: buffers) else { return }
             authenticated = true
         }
     }
@@ -924,13 +1191,16 @@ final class HLSLocalServer: @unchecked Sendable {
     /// unauthenticated connection also by `firstByteDeadline`. A peer sending one byte a minute
     /// used to keep a slot for as long as the head had room.
     private func readHTTPRequest(_ fd: Int32, firstByteDeadline: TimeInterval,
-                                 authenticated: Bool) -> Data? {
+                                 authenticated: Bool, buffers: ConnectionBuffers) -> Data? {
         var buffer = Data()
-        var chunk = [UInt8](repeating: 0, count: 4096)
         var deadline = firstByteDeadline
+        var firstRecv = true
         while true {
-            let remaining = deadline - Self.uptimeSeconds()
-            guard remaining > 0, Self.setReceiveTimeout(fd, seconds: remaining) else {
+            let remaining = (firstRecv && authenticated)
+                ? Self.keepAliveIdleSeconds
+                : (deadline - Self.uptimeSeconds())
+            firstRecv = false
+            guard remaining > 0, Self.setReceiveTimeoutIfNeeded(fd, seconds: remaining, buffers: buffers) else {
                 // A stranger that never finished a head is expected noise on a LAN listener, and
                 // one line each would let it scroll the host's log ring.
                 EngineLog.emit("[HLSLocalServer] request head deadline passed fd=\(fd) bytes=\(buffer.count)"
@@ -938,9 +1208,7 @@ final class HLSLocalServer: @unchecked Sendable {
                                category: .hlsServer, level: authenticated ? .info : .verbose)
                 return nil
             }
-            let n = chunk.withUnsafeMutableBufferPointer { ptr -> Int in
-                recv(fd, ptr.baseAddress, ptr.count, 0)
-            }
+            let n = recv(fd, buffers.requestChunk, ConnectionBuffers.requestReadChunkSize, 0)
             if n == 0 {
                 if buffer.isEmpty { return nil }
                 emitRequestProblem("[HLSLocalServer] peer EOF mid-request fd=\(fd)",
@@ -962,7 +1230,7 @@ final class HLSLocalServer: @unchecked Sendable {
             if buffer.isEmpty {
                 deadline = min(deadline, Self.uptimeSeconds() + Self.requestHeadSeconds)
             }
-            buffer.append(chunk, count: n)
+            buffer.append(buffers.requestChunk, count: n)
             if let end = findHeadersTerminator(buffer) {
                 return buffer.prefix(end + 4)
             }
@@ -974,12 +1242,23 @@ final class HLSLocalServer: @unchecked Sendable {
         }
     }
 
-    private static func setReceiveTimeout(_ fd: Int32, seconds: TimeInterval) -> Bool {
+    private static func setReceiveTimeoutIfNeeded(_ fd: Int32, seconds: TimeInterval,
+                                                  buffers: ConnectionBuffers) -> Bool {
         let whole = Int(seconds)
-        var timeout = timeval(
-            tv_sec: whole, tv_usec: Int32(max(1, (seconds - Double(whole)) * 1_000_000)))
-        return setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout,
-                          socklen_t(MemoryLayout<timeval>.size)) == 0
+        let frac = Int32((seconds - Double(whole)) * 1_000_000)
+        // Darwin treats {0, 0} as infinite timeout; clamp sub-microsecond positive waits to 1 us.
+        let usec: Int32 = (whole == 0 && frac <= 0) ? 1 : max(0, frac)
+        if buffers.lastReceiveTimeoutSec == whole && buffers.lastReceiveTimeoutUsec == usec {
+            return true
+        }
+        var timeout = timeval(tv_sec: whole, tv_usec: usec)
+        let ok = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout,
+                            socklen_t(MemoryLayout<timeval>.size)) == 0
+        if ok {
+            buffers.lastReceiveTimeoutSec = whole
+            buffers.lastReceiveTimeoutUsec = usec
+        }
+        return ok
     }
 
     private static func uptimeSeconds() -> TimeInterval {
@@ -1018,7 +1297,8 @@ final class HLSLocalServer: @unchecked Sendable {
             category: .hlsServer)
     }
 
-    private func processRequest(_ request: Data, on fd: Int32, authenticated: Bool) -> Bool {
+    private func processRequest(_ request: Data, on fd: Int32, authenticated: Bool,
+                                buffers: ConnectionBuffers) -> Bool {
         byteCounterLock.lock()
         _requestCount &+= 1
         byteCounterLock.unlock()
@@ -1076,7 +1356,8 @@ final class HLSLocalServer: @unchecked Sendable {
         EngineLog.emit("[HLSLocalServer] \(loggedRequest) fd=\(fd)", category: .hlsServer)
         // #227 diag: name each distinct client once, so an AirPlay session shows whether the receiver fetches
         // for itself (its own LAN address appears) or the sender pulls everything (only 127.0.0.1 / own IP).
-        if let peer = Self.peerAddress(of: fd) {
+        let peer = Self.peerAddress(of: fd)
+        if let peer {
             stateLock.lock()
             let isNewPeer = loggedPeers.insert(peer).inserted
             stateLock.unlock()
@@ -1158,6 +1439,15 @@ final class HLSLocalServer: @unchecked Sendable {
                                contentType: "application/vnd.apple.mpegurl")
             }
             return send404(fd: fd, path: normalizedPath, reason: "no masterCodecs")
+
+        case "/\(RemoteHLSMasterRewrite.servedVariantURI)":
+            let userAgent = Self.requestHeader(
+                named: "user-agent", in: Array(text.components(separatedBy: "\r\n").dropFirst()))
+            guard let body = provider?.servedVariantPlaylist(userAgent: userAgent) else {
+                return send404(fd: fd, path: normalizedPath, reason: "no served origin variant")
+            }
+            return send200(fd: fd, path: normalizedPath, data: Data(body.utf8),
+                           contentType: "application/vnd.apple.mpegurl")
 
         case "/master_hdr.m3u8":
             // #98: HDR-preserving reduced master (DV signaling dropped, source range + subtitle
@@ -1249,8 +1539,10 @@ final class HLSLocalServer: @unchecked Sendable {
             // a visible level would push the surrounding evidence out of the 300-line ring, and it is
             // exactly the surrounding evidence that says WHY a segment came out empty.
             let cues = vtt.components(separatedBy: "-->").count - 1
-            // An AE#1052 marker is empty on purpose and gets refetched on the next select.
-            if cues == 0, prov.nativeSubtitleServesSilently(ordinal: parsed.ordinal) == false {
+            // AE#1052: a marker and a bitmap rendition nothing fills are empty on purpose, and the
+            // select that later gives either one text deselects and reselects, so AVKit asks again.
+            // The second case is logged once per rendition by the provider.
+            if cues == 0, prov.nativeSubtitleServesEmptyByDesign(ordinal: parsed.ordinal) == false {
                 EngineLog.emit("[HLSLocalServer] served an EMPTY subtitle .vtt ord=\(parsed.ordinal) "
                                + "seg=\(seg) bytes=\(vtt.utf8.count); the receiver caches this segment "
                                + "as it is and never asks again", category: .hlsServer)
@@ -1284,13 +1576,14 @@ final class HLSLocalServer: @unchecked Sendable {
 
         case let p where p.hasPrefix("/iframe") && p.hasSuffix(".mp4"):
             guard let index = Self.parseIFramePath(p),
-                  let data = provider?.iFrameSegment(at: index), !data.isEmpty else {
+                  let data = provider?.iFrameSegment(at: index, isAbandoned: { Self.peerHasClosed(fd) }),
+                  !data.isEmpty else {
                 return send404(fd: fd, path: normalizedPath, reason: "no I-frame for \(normalizedPath)")
             }
             return send200(fd: fd, path: normalizedPath, data: data, contentType: "video/mp4")
 
         case "/init.mp4":
-            stateLock.lock(); servedMediaBytes = true; stateLock.unlock()
+            noteMediaRequest(peer: peer)
             let data = provider?.initSegment() ?? Data()
             if data.isEmpty {
                 return send404(fd: fd, path: normalizedPath,
@@ -1316,7 +1609,7 @@ final class HLSLocalServer: @unchecked Sendable {
             }
             if normalizedPath.hasPrefix("/seg"),
                normalizedPath.hasSuffix(".mp4") {
-                stateLock.lock(); servedMediaBytes = true; stateLock.unlock()
+                noteMediaRequest(peer: peer)
                 let indexStr = normalizedPath.dropFirst(4).dropLast(4)
                 if let index = Int(indexStr), index >= 0 {
                     // AE#418 round 7: every exit from this branch says what became of the request, so
@@ -1334,7 +1627,8 @@ final class HLSLocalServer: @unchecked Sendable {
                         let outcome = send200File(fd: fd, path: normalizedPath,
                                                   fileURL: url,
                                                   contentType: "video/mp4",
-                                                  segmentIndex: index)
+                                                  segmentIndex: index,
+                                                  buffers: buffers)
                         // A cache entry can outlive its file, and that answer is a retriable 503: the
                         // request is not answered yet, so it says nothing about the placement.
                         switch outcome.body {
@@ -1349,6 +1643,9 @@ final class HLSLocalServer: @unchecked Sendable {
                     // ~3.5 s time-to-first-byte watchdog logs -12889 per silent request and three
                     // strikes fail the item (failedToPlayToEndTime, terminal from the couch).
                     let early = EarlyHeaderState()
+                    // Waiting on the producer only, never while writing: a write blocked on a
+                    // consumer that stopped reading is the dead loader the stall ladder replaces.
+                    beginWaitingMediaServe(fd)
                     let source = provider?.mediaSegmentSource(at: index, onSlow: { [weak self] in
                         guard let self, early.markSentOnce() else { return }
                         EngineLog.emit(
@@ -1358,6 +1655,7 @@ final class HLSLocalServer: @unchecked Sendable {
                                           data: Self.chunkedResponseHeader(contentType: "video/mp4"),
                                           path: "\(normalizedPath) [early header]")
                     })
+                    endWaitingMediaServe(fd)
                     // A segment being written: commit the chunked header (unless the slow-serve
                     // signal already did) and send each fragment as it lands. An abandoned segment
                     // ends the connection without the final chunk, so AVPlayer retries it rather
@@ -1452,20 +1750,64 @@ final class HLSLocalServer: @unchecked Sendable {
     static let chunkFrameTrailer = Data("\r\n".utf8)
     static let chunkedFinal = Data("0\r\n\r\n".utf8)
 
+    /// Formats `<hex size>\r\n` into `buf` (caller supplies at least 24 bytes) with zero heap allocations.
+    static func formatChunkHeader(size: Int, into buf: UnsafeMutablePointer<UInt8>) -> Int {
+        var value = UInt64(bitPattern: Int64(max(0, size)))
+        var digits: (UInt64, UInt64) = (0, 0) // 16 hex digits max for UInt64
+        var count = 0
+        withUnsafeMutableBytes(of: &digits) { raw in
+            let d = raw.bindMemory(to: UInt8.self)
+            repeat {
+                let nibble = UInt8(value & 0xF)
+                d[count] = nibble < 10 ? (0x30 &+ nibble) : (0x61 &+ (nibble &- 10))
+                count += 1
+                value >>= 4
+            } while value != 0
+            for i in 0..<count {
+                buf[i] = d[count - 1 - i]
+            }
+        }
+        buf[count] = 0x0D // '\r'
+        buf[count + 1] = 0x0A // '\n'
+        return count + 2
+    }
+
     /// Body for a progressively delivered segment: one chunk per read (usually the fragment the muxer
     /// just flushed), the final chunk once the sealed segment is read to its end. Returns false
     /// without the final chunk when the producer abandons the segment.
     private func sendProgressiveBody(fd: Int32, path: String, reader: ProgressiveSegmentReader) -> Bool {
         let provider = self.provider
         var sent = 0
+        var hdrStorage: (UInt64, UInt64, UInt64) = (0, 0, 0) // 24-byte stack buffer for "<hex>\r\n"
+        var trailer: (UInt8, UInt8) = (0x0D, 0x0A)
         while true {
-            switch reader.next() {
+            // A client that left mid-segment ends the serve at once, not when the producer is done.
+            beginWaitingMediaServe(fd)
+            let next = reader.next(isCancelled: { Self.peerHasClosed(fd) })
+            endWaitingMediaServe(fd)
+            switch next {
             case .bytes(let data):
-                guard writeAll(fd: fd, data: Self.chunkFrameHeader(size: data.count), path: "\(path) [chunk size]"),
-                      writeAll(fd: fd, data: data, path: path),
-                      writeAll(fd: fd, data: Self.chunkFrameTrailer, path: "\(path) [chunk trailer]") else {
-                    return false
+                guard !data.isEmpty else { continue }
+                let ok = withUnsafeMutableBytes(of: &hdrStorage) { hdrRaw -> Bool in
+                    let hdrPtr = hdrRaw.baseAddress!.assumingMemoryBound(to: UInt8.self)
+                    let hdrLen = Self.formatChunkHeader(size: data.count, into: hdrPtr)
+                    return data.withUnsafeBytes { dataRaw -> Bool in
+                        guard let dataBase = dataRaw.baseAddress else { return false }
+                        return withUnsafeBytes(of: &trailer) { trailerRaw -> Bool in
+                            var iovs = (
+                                iovec(iov_base: UnsafeMutableRawPointer(hdrPtr), iov_len: hdrLen),
+                                iovec(iov_base: UnsafeMutableRawPointer(mutating: dataBase), iov_len: data.count),
+                                iovec(iov_base: UnsafeMutableRawPointer(mutating: trailerRaw.baseAddress!), iov_len: 2)
+                            )
+                            return withUnsafeMutablePointer(to: &iovs) { tuplePtr in
+                                tuplePtr.withMemoryRebound(to: iovec.self, capacity: 3) { iovPtr in
+                                    writevAll(fd: fd, iovecs: iovPtr, count: 3, path: path)
+                                }
+                            }
+                        }
+                    }
                 }
+                guard ok else { return false }
                 sent += data.count
                 provider?.didDeliverProgressiveChunk(index: reader.index)
             case .finished:
@@ -1479,26 +1821,52 @@ final class HLSLocalServer: @unchecked Sendable {
                     + "closing so AVPlayer asks for it again",
                     category: .hlsServer)
                 return false
+            case .cancelled:
+                EngineLog.emit(
+                    "[HLSLocalServer] \(path): the client closed the connection after \(sent) B sent",
+                    category: .hlsServer, level: .verbose)
+                return false
             }
         }
     }
 
-    /// Body for an early-header serve: the whole segment as one chunk. Four separate send()
-    /// calls so mmap-backed segment Data is never copied into a Swift heap buffer.
+    /// Body for an early-header serve: the whole segment as one chunk. Uses writev() so mmap-backed
+    /// segment Data is never copied into a Swift heap buffer and framing goes out in a single syscall.
     private func sendChunkedBody(fd: Int32, path: String, data: Data) -> Bool {
         EngineLog.emit(
             "[HLSLocalServer] -> 200 \(path) bytes=\(data.count) type=video/mp4 [chunked, early header]",
             category: .hlsServer, level: .verbose)
-        guard writeAll(fd: fd, data: Self.chunkFrameHeader(size: data.count), path: "\(path) [chunk size]"),
-              writeAll(fd: fd, data: data, path: path),
-              writeAll(fd: fd, data: Self.chunkFrameTrailer, path: "\(path) [chunk trailer]"),
-              writeAll(fd: fd, data: Self.chunkedFinal, path: "\(path) [chunk final]") else {
-            return false
+        guard !data.isEmpty else {
+            return writeAll(fd: fd, data: Self.chunkedFinal, path: "\(path) [chunk final]")
         }
-        return true
+        var hdrStorage: (UInt64, UInt64, UInt64) = (0, 0, 0)
+        // Combined chunk trailer ("\r\n") + terminating zero chunk ("0\r\n\r\n").
+        var trailerFinal: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+            0x0D, 0x0A, 0x30, 0x0D, 0x0A, 0x0D, 0x0A
+        )
+        return withUnsafeMutableBytes(of: &hdrStorage) { hdrRaw -> Bool in
+            let hdrPtr = hdrRaw.baseAddress!.assumingMemoryBound(to: UInt8.self)
+            let hdrLen = Self.formatChunkHeader(size: data.count, into: hdrPtr)
+            return data.withUnsafeBytes { dataRaw -> Bool in
+                guard let dataBase = dataRaw.baseAddress else { return false }
+                return withUnsafeBytes(of: &trailerFinal) { endRaw -> Bool in
+                    var iovs = (
+                        iovec(iov_base: UnsafeMutableRawPointer(hdrPtr), iov_len: hdrLen),
+                        iovec(iov_base: UnsafeMutableRawPointer(mutating: dataBase), iov_len: data.count),
+                        iovec(iov_base: UnsafeMutableRawPointer(mutating: endRaw.baseAddress!), iov_len: 7)
+                    )
+                    return withUnsafeMutablePointer(to: &iovs) { tuplePtr in
+                        tuplePtr.withMemoryRebound(to: iovec.self, capacity: 3) { iovPtr in
+                            writevAll(fd: fd, iovecs: iovPtr, count: 3, path: path)
+                        }
+                    }
+                }
+            }
+        }
     }
 
-    /// Shared response-header builder. Header and body are sent in two separate send() calls: data may be mmap-backed and must NOT be copied via Data.append (would materialize segment into Swift heap, defeating the BSD-socket rewrite).
+    /// Shared response-header builder. Header and body are gathered via writev() so mmap-backed data
+    /// is never copied via Data.append (would materialize segment into Swift heap).
     private static func responseHeader(
         status: String, contentLength: Int, contentType: String?
     ) -> Data {
@@ -1521,10 +1889,24 @@ final class HLSLocalServer: @unchecked Sendable {
         EngineLog.emit("[HLSLocalServer] -> 200 \(path) bytes=\(data.count) type=\(contentType)",
                        category: .hlsServer, level: .verbose)
 
-        guard writeAll(fd: fd, data: headerData, path: "\(path) [header]") else {
-            return false
+        if data.isEmpty {
+            return writeAll(fd: fd, data: headerData, path: "\(path) [header]")
         }
-        return writeAll(fd: fd, data: data, path: path)
+        return headerData.withUnsafeBytes { hdrRaw -> Bool in
+            guard let hdrBase = hdrRaw.baseAddress else { return false }
+            return data.withUnsafeBytes { dataRaw -> Bool in
+                guard let dataBase = dataRaw.baseAddress else { return false }
+                var iovs = (
+                    iovec(iov_base: UnsafeMutableRawPointer(mutating: hdrBase), iov_len: headerData.count),
+                    iovec(iov_base: UnsafeMutableRawPointer(mutating: dataBase), iov_len: data.count)
+                )
+                return withUnsafeMutablePointer(to: &iovs) { tuplePtr in
+                    tuplePtr.withMemoryRebound(to: iovec.self, capacity: 2) { iovPtr in
+                        writevAll(fd: fd, iovecs: iovPtr, count: 2, path: path)
+                    }
+                }
+            }
+        }
     }
 
     /// What a file-backed serve answered with, alongside whether the write went through. AE#418
@@ -1533,10 +1915,21 @@ final class HLSLocalServer: @unchecked Sendable {
     enum FileServeBody { case segment, refusal, retry }
 
     private func send200File(fd: Int32, path: String, fileURL: URL, contentType: String,
-                             segmentIndex: Int? = nil) -> (body: FileServeBody, writeSucceeded: Bool) {
-        let fsAttrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path)
-        let fileSize = (fsAttrs?[.size] as? Int) ?? 0
-        if fileSize == 0 {
+                             segmentIndex: Int? = nil,
+                             buffers: ConnectionBuffers) -> (body: FileServeBody, writeSucceeded: Bool) {
+        let fileFd = fileURL.withUnsafeFileSystemRepresentation { fsPath -> Int32 in
+            guard let fsPath else { return -1 }
+            return open(fsPath, O_RDONLY)
+        }
+        var fileSize = 0
+        if fileFd >= 0 {
+            var st = stat()
+            if fstat(fileFd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_size > 0 {
+                fileSize = Int(st.st_size)
+            }
+        }
+        guard fileFd >= 0, fileSize > 0 else {
+            if fileFd >= 0 { close(fileFd) }
             let reason = "file \(fileURL.lastPathComponent) missing or empty"
             // #50 / AE#451: the in-range-is-never-404 rule belongs to the index, not to the path
             // that answers it. A cache entry can outlive its file (a sibling session's stale-dir
@@ -1550,6 +1943,7 @@ final class HLSLocalServer: @unchecked Sendable {
             }
             return (.refusal, send404(fd: fd, path: path, reason: reason))
         }
+        defer { close(fileFd) }
 
         let headerData = Self.responseHeader(status: "200 OK", contentLength: fileSize, contentType: contentType)
 
@@ -1559,8 +1953,10 @@ final class HLSLocalServer: @unchecked Sendable {
         guard writeAll(fd: fd, data: headerData, path: "\(path) [header]") else {
             return (.segment, false)
         }
-        return (.segment, streamFileToSocket(fileURL: fileURL, socketFd: fd, path: path,
-                                             expectedLength: fileSize))
+        return (.segment, streamFileToSocket(fileFd: fileFd, socketFd: fd, path: path,
+                                             expectedLength: fileSize,
+                                             buffer: buffers.fileStreamBuffer(),
+                                             chunkSize: ConnectionBuffers.fileStreamChunkSize))
     }
 
     static func requestHeader(named name: String, in lines: [String]) -> String? {
@@ -1674,6 +2070,49 @@ final class HLSLocalServer: @unchecked Sendable {
         return .notFound
     }
 
+    /// Blocking gather-write loop over POSIX `iovec` elements, cleanly advancing across partial writes.
+    /// Mutates `iovecs` in place as bytes are drained. `SO_NOSIGPIPE` on the socket prevents SIGPIPE.
+    func writevAll(fd: Int32, iovecs: UnsafeMutablePointer<iovec>, count: Int, path: String) -> Bool {
+        var total = 0
+        for i in 0..<count { total += iovecs[i].iov_len }
+        if total == 0 { return true }
+
+        var idx = 0
+        while idx < count {
+            if iovecs[idx].iov_len == 0 {
+                idx += 1
+                continue
+            }
+            let n = Darwin.writev(fd, iovecs.advanced(by: idx), Int32(count - idx))
+            if n < 0 {
+                let err = errno
+                if err == EINTR { continue }
+                EngineLog.emit("[HLSLocalServer] writev failed for \(path): errno=\(err)",
+                               category: .hlsServer)
+                return false
+            }
+            if n == 0 {
+                EngineLog.emit("[HLSLocalServer] writev returned 0 for \(path)",
+                               category: .hlsServer)
+                return false
+            }
+            var remaining = n
+            while idx < count, remaining > 0 {
+                let len = iovecs[idx].iov_len
+                if remaining >= len {
+                    remaining -= len
+                    idx += 1
+                } else {
+                    iovecs[idx].iov_base = iovecs[idx].iov_base?.advanced(by: remaining)
+                    iovecs[idx].iov_len = len - remaining
+                    remaining = 0
+                }
+            }
+        }
+        bumpBytesSent(total)
+        return true
+    }
+
     /// Blocking send loop. Uses withUnsafeBytes so mmap-backed Data stays mmap-backed (kernel page-faults in only the bytes copied to the socket send buffer, no heap accumulation).
     private func writeAll(fd: Int32, data: Data, path: String) -> Bool {
         var written = 0
@@ -1703,28 +2142,15 @@ final class HLSLocalServer: @unchecked Sendable {
         return true
     }
 
-    /// Chunked file -> socket stream (256 KB buffer). sendfile(2) tried first but is SIGSYS'd by tvOS sandbox; reverted to read+send. expectedLength must match Content-Length exactly: a file that grew or shrank between stat and read would shift HTTP framing on the keep-alive connection. Short file fails the response (closes connection) rather than leaving the client waiting.
-    private func streamFileToSocket(fileURL: URL, socketFd: Int32, path: String,
-                             expectedLength: Int) -> Bool {
-        let handle: FileHandle
-        do {
-            handle = try FileHandle(forReadingFrom: fileURL)
-        } catch {
-            EngineLog.emit("[HLSLocalServer] file open failed \(path): \(error)",
-                           category: .hlsServer)
-            return false
-        }
-        let fileFd = handle.fileDescriptor
-        defer { try? handle.close() }
-
-        let chunkSize = 256 * 1024
-        let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: chunkSize)
-        defer { buffer.deallocate() }
-
+    /// Chunked file -> socket stream using a caller-owned reusable 256 KB buffer. sendfile(2) tried first but is SIGSYS'd by tvOS sandbox; reverted to read+send. expectedLength must match Content-Length exactly: a file that grew or shrank between fstat and read would shift HTTP framing on the keep-alive connection. Short file fails the response (closes connection) rather than leaving the client waiting.
+    private func streamFileToSocket(fileFd: Int32, socketFd: Int32, path: String,
+                                    expectedLength: Int,
+                                    buffer: UnsafeMutablePointer<UInt8>,
+                                    chunkSize: Int) -> Bool {
         var totalSent: Int = 0
         while true {
             if totalSent >= expectedLength {
-                // File grew after stat; do not send excess bytes.
+                // File grew after fstat; do not send excess bytes.
                 bumpBytesSent(totalSent)
                 bumpSendfileBytes(totalSent)
                 return true
@@ -1732,7 +2158,7 @@ final class HLSLocalServer: @unchecked Sendable {
             let want = min(chunkSize, expectedLength - totalSent)
             let nRead = read(fileFd, buffer, want)
             if nRead == 0 {
-                // File shrank after stat; fail to avoid framing desync.
+                // File shrank after fstat; fail to avoid framing desync.
                 EngineLog.emit(
                     "[HLSLocalServer] short file \(path): sent=\(totalSent) expected=\(expectedLength)",
                     category: .hlsServer
@@ -1952,6 +2378,17 @@ final class HLSLocalServer: @unchecked Sendable {
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { entry in videoPrefixes.contains { entry.hasPrefix($0) } }
         return video.isEmpty ? codecs : video.joined(separator: ",")
+    }
+
+    /// True once the client closed its end. AVKit moves on while a request waits for the side reader,
+    /// and a request nobody reads any more should not cost a source read. Peeks, so a pipelined next
+    /// request on the same connection stays where it is.
+    static func peerHasClosed(_ fd: Int32) -> Bool {
+        var byte: UInt8 = 0
+        let n = recv(fd, &byte, 1, Int32(MSG_PEEK | MSG_DONTWAIT))
+        if n == 0 { return true }
+        if n < 0 { return errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR }
+        return false
     }
 
     /// "/iframe{N}.mp4" -> N. nil for the init, for a negative or non-numeric index, and for any
@@ -2217,6 +2654,11 @@ final class HLSLocalServer: @unchecked Sendable {
         } else {
             // EXT-X-PLAYLIST-TYPE:VOD lets AVPlayer prune fetched segments past the buffer-behind window; without it RSS grows linearly with segment count for the whole playback.
             lines.append("#EXT-X-PLAYLIST-TYPE:VOD")
+            // AE#1128: without it a media playlist loaded directly made AVPlayer begin each exact seek
+            // 1 to 3 segments early to find a decodable start (2 segments at a 2 s GOP, 3 at 4 s).
+            if provider.segmentsStartOnRandomAccess {
+                lines.append("#EXT-X-INDEPENDENT-SEGMENTS")
+            }
         }
         // Absolute custom-scheme URIs route sub-resources through AVAssetResourceLoader; relative URIs go through CFNetwork (aetherctl workflow).
         let initURI: (Int) -> String
@@ -2270,6 +2712,8 @@ enum HLSLocalServerError: Error, CustomStringConvertible, LocalizedError {
     case bind(errno: Int32)
     case listen(errno: Int32)
     case getsockname(errno: Int32)
+    /// A `stop()` landed while `ensureListening()` bound the port again; the stop stands.
+    case stoppedDuringRebind
 
     var description: String {
         switch self {
@@ -2277,6 +2721,7 @@ enum HLSLocalServerError: Error, CustomStringConvertible, LocalizedError {
         case .bind(let e):         return "HLSLocalServer: bind() failed (errno=\(e))"
         case .listen(let e):       return "HLSLocalServer: listen() failed (errno=\(e))"
         case .getsockname(let e):  return "HLSLocalServer: getsockname() failed (errno=\(e))"
+        case .stoppedDuringRebind: return "HLSLocalServer: stopped while its port was bound again"
         }
     }
 

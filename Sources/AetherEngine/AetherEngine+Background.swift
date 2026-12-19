@@ -27,6 +27,7 @@ extension AetherEngine {
             forName: UIApplication.didEnterBackgroundNotification,
             object: nil, queue: .main
         ) { [weak self] _ in
+            DeinterlaceFilter.appInBackground = true
             Task { @MainActor in
                 guard let self = self else { return }
                 self.noteDidEnterBackground()
@@ -52,9 +53,25 @@ extension AetherEngine {
                 if returnedFromBackground { Self.clearPanelRefusalOnForegroundReturn() }
                 self.backgroundActionOwed = false
                 self.noteVideoPresentationToHost()
+                // tvOS has no willEnterForeground observer here; this clears it there (AE#1217).
+                DeinterlaceFilter.appInBackground = false
             }
         }
         retainLifecycleObserver(fgObserver)
+
+        #if os(iOS)
+        // AE#1217: iOS reclaims the sockets of an app it suspends. The loopback server's listener then
+        // dies without a stop, and AVPlayer or an AirPlay receiver would be pointed at a dead port the
+        // moment the app is back. willEnterForeground comes before the external-playback edge.
+        let resumeObserver = nc.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            DeinterlaceFilter.appInBackground = false
+            Task { @MainActor in self?.restoreServerAfterSuspension() }
+        }
+        retainLifecycleObserver(resumeObserver)
+        #endif
 
         // AE#597: mediaserverd can reset or be lost underneath a running process, and the platform
         // contract is that every audio and video object the process holds is invalid afterwards and
@@ -77,6 +94,8 @@ extension AetherEngine {
 
         #if os(iOS) || os(tvOS)
         AudioRouteDescription.changeLogger
+        // Primed at engine setup, so the first attach of the Atmos activator already knows the route (AE#1287).
+        AudioRouteDescription.routeCache.refresh()
         #endif
 
         #if os(iOS) || os(tvOS)
@@ -119,7 +138,6 @@ extension AetherEngine {
             #endif
             Task { @MainActor in
                 guard let self else { return }
-                let session = AVAudioSession.sharedInstance()
                 if began {
                     let intent = self.nativeHost?.transportIntentIsPlaying ?? (self.state == .playing)
                     let stateEligible: Bool
@@ -131,7 +149,12 @@ extension AetherEngine {
                     // An idle or failed session has no playback to protect, and a stale BEGAN must not
                     // leave a later session unplayable.
                     if stateEligible { self.noteAudioInterruptionBegan() }
-                    EngineLog.emit("[AetherEngine] AVAudioSession interruption BEGAN reason=\(reason) resumeArmed=\(self.resumeAfterInterruption) otherAudio=\(session.isOtherAudioPlaying) silenceHint=\(session.secondaryAudioShouldBeSilencedHint)", category: .engine)
+                    // Both getters are audio-server XPC calls, read off the main actor (AE#1287).
+                    let resumeArmed = self.resumeAfterInterruption
+                    AudioRouteDescription.log(category: .engine, read: {
+                        let session = AVAudioSession.sharedInstance()
+                        return "otherAudio=\(session.isOtherAudioPlaying) silenceHint=\(session.secondaryAudioShouldBeSilencedHint)"
+                    }) { "[AetherEngine] AVAudioSession interruption BEGAN reason=\(reason) resumeArmed=\(resumeArmed) \($0)" }
                 } else {
                     let shouldResume = AVAudioSession.InterruptionOptions(rawValue: optionsRaw).contains(.shouldResume)
                     #if os(iOS)
@@ -150,7 +173,10 @@ extension AetherEngine {
                         deferredPlay: deferredPlay, backgroundSafe: backgroundSafe)
                     let pausesBefore = self.userPauseCount
                     let loadBefore = self.loadGeneration
-                    EngineLog.emit("[AetherEngine] AVAudioSession interruption ENDED shouldResume=\(shouldResume) otherAudio=\(session.isOtherAudioPlaying) resumeArmed=\(self.resumeAfterInterruption) autoResume=\(firing) deferredPlay=\(deferredPlay)", category: .engine)
+                    let resumeArmed = self.resumeAfterInterruption
+                    AudioRouteDescription.log(category: .engine, read: {
+                        "\(AVAudioSession.sharedInstance().isOtherAudioPlaying)"
+                    }) { "[AetherEngine] AVAudioSession interruption ENDED shouldResume=\(shouldResume) otherAudio=\($0) resumeArmed=\(resumeArmed) autoResume=\(firing) deferredPlay=\(deferredPlay)" }
                     if firing {
                         self.resumeAfterInterruption = false
                         // AE#549: the native path gets its session back from AVFoundation, the renderer
@@ -163,6 +189,9 @@ extension AetherEngine {
                             EngineLog.emit("[AetherEngine] AE#549: reactivating the renderer audio session before the resume",
                                            category: .engine)
                             await self.activateRendererAudioSession()
+                        } else if self.nativeHost != nil {
+                            // AE#1110: a host on the bare layer has no AVKit view to hand it back.
+                            await self.activateNativeAudioSession("interruption ended, before the resume")
                         }
                         // A pause pressed while the session was being reactivated wins.
                         guard self.userPauseCount == pausesBefore, self.loadGeneration == loadBefore else { return }
@@ -232,8 +261,20 @@ extension AetherEngine {
     func endLoadInFlight(_ generation: UInt64) {
         guard loadInFlightGeneration == generation else { return }
         loadInFlightGeneration = nil
+        settlePlayRequestedDuringLoad()
         settleOwedBackgroundAction()
         settleOwedUpscaleNativeReturn()
+    }
+
+    /// AE#1117: the one place a play press held during a load is acted on. Runs before the owed
+    /// background decision, so that decision judges the state the press left (LIF-201).
+    func settlePlayRequestedDuringLoad() {
+        guard playRequestedDuringLoad else { return }
+        playRequestedDuringLoad = false
+        guard Self.heldPlayIsOwedAtLoadExit(autostarted: Self.loadPerformsAutostart(loadedOptions),
+                                            state: state) else { return }
+        EngineLog.emit("[AetherEngine] play() held during the load is given at its exit (AE#1117)", category: .engine)
+        play()
     }
 
     /// didEnterBackground's bookkeeping. Audit CORE-2: a load or seek in flight has a pipeline
@@ -453,7 +494,8 @@ extension AetherEngine {
             category: .engine)
         let teardownStart = DispatchTime.now()
         stopInternal(resetDisplayCriteria: false, keepNativeHost: true, keepCustomReader: true)
-        releaseSubtitleProxyForBackground()
+        closeLiveIngestForBackground()
+        releaseRemoteHLSStandInForBackground()
         // Session torn down; host will reload + repause on foreground return.
         state = .paused
         let teardownMs = Double(
@@ -465,18 +507,26 @@ extension AetherEngine {
             category: .engine)
     }
 
+    /// Closes forward-only live ingest readers on background teardown while keeping `customReader`
+    /// attached so `isCustomSource`, `loadedURL`, and `customSourceIsSeekable` stay preserved (AE#526).
+    private func closeLiveIngestForBackground() {
+        (customReader as? LiveIngestSourceInfo)?.companionAudioReader?.close()
+        (customReader as? HLSLiveIngestReader)?.invalidateTransport()
+    }
+
     /// AE#597: `stopInternal` does not touch the proxy, so without this its loopback socket rides
     /// the suspension. Both background teardowns call it, the awaited one and the synchronous
     /// backstop the system takes when it reclaims the grace assertion early.
-    private func releaseSubtitleProxyForBackground() {
-        guard Self.shouldReleaseSubtitleProxyForBackground(
-            hasProxy: remoteHLSSubtitleProxy != nil, isCustomSource: isCustomSource) else { return }
-        remoteHLSSubtitleProxy?.tearDown()
-        remoteHLSSubtitleProxy = nil
+    private func releaseRemoteHLSStandInForBackground() {
+        guard Self.shouldReleaseRemoteHLSStandInForBackground(
+            hasProxy: remoteHLSStandIn != nil, isCustomSource: isCustomSource) else { return }
+        remoteHLSStandIn?.tearDown()
+        remoteHLSStandIn = nil
         injectedSubtitleRenditionNames = [:]
         detachRemoteHLSCueClock()   // AE#616
+        detachTimelineGapObserver()
         EngineLog.emit(
-            "[AetherEngine] #597 background teardown: remote-HLS subtitle proxy released",
+            "[AetherEngine] #597 background teardown: remote-HLS stand-in released",
             category: .engine)
     }
 
@@ -582,7 +632,8 @@ extension AetherEngine {
             EngineLog.emit("[AetherEngine] background grace assertion expired early, synchronous teardown (#127)", category: .engine)
             captureBackgroundTeardownSelection()   // #357, as in teardownVideoForBackground
             stopInternal(resetDisplayCriteria: false, keepNativeHost: true, keepCustomReader: true)
-            releaseSubtitleProxyForBackground()
+            closeLiveIngestForBackground()
+            releaseRemoteHLSStandInForBackground()
             state = .paused
         }
         endBackgroundGraceAssertion(assertion)
@@ -603,4 +654,15 @@ extension AetherEngine {
     }
     #endif
     #endif
+
+    /// AE#1217: bind the native session's port again if the suspension took it, or rebuild the session
+    /// when the port is gone for good. A live listener costs one getsockname.
+    @MainActor
+    func restoreServerAfterSuspension() {
+        guard playbackBackend == .native, let session = nativeVideoSession, loadedURL != nil else { return }
+        guard !session.ensureServerListening() else { return }
+        EngineLog.emit("[AetherEngine] the session's server lost its port in the suspension; reloading",
+                       category: .engine)
+        Task { try? await reloadAtCurrentPosition() }
+    }
 }

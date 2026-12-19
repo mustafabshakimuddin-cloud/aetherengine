@@ -36,10 +36,46 @@ enum BDTitleSelector {
     /// "default plays the main title" behavior). Trivially-short playlists and repeated-clip decoys are
     /// filtered (see above); if filtering would leave nothing, the unfiltered set is used.
     static func enumerateTitles(_ playlists: [MPLSPlaylist]) -> [DiscTitle] {
-        let minTicks = UInt64(minTitleSeconds * discTickRate)
-        let real = playlists.filter { $0.durationTicks >= minTicks && !isRepeatedClipDecoy($0) }
-        let pool = real.isEmpty ? playlists : real
-        return pool.sorted { $0.durationTicks > $1.durationTicks }
+        makeTitles(titlePool(playlists))
+    }
+
+    /// Why the rules drop a parsed playlist, nil when they keep it. The fallback is not applied here.
+    /// When every playlist gets a reason, they all become titles anyway (`titlePool`).
+    static func exclusionReason(_ playlist: MPLSPlaylist) -> ExcludedDiscPlaylist.Reason? {
+        if playlist.durationTicks < UInt64(minTitleSeconds * discTickRate) { return .tooShort }
+        if isRepeatedClipDecoy(playlist) { return .repeatedClipDecoy }
+        return nil
+    }
+
+    private static func titlePool(_ playlists: [MPLSPlaylist]) -> [MPLSPlaylist] {
+        titlePool(playlists, reasons: playlists.map(exclusionReason)).pool
+    }
+
+    /// The playlists that become titles, and the ones the rules drop with their reasons. Each reason is
+    /// worked out once, since decoy detection walks every PlayItem.
+    private static func titlePool(_ playlists: [MPLSPlaylist], reasons: [ExcludedDiscPlaylist.Reason?])
+        -> (pool: [MPLSPlaylist], dropped: [(MPLSPlaylist, ExcludedDiscPlaylist.Reason)]) {
+        let pairs = zip(playlists, reasons)
+        let real = pairs.filter { $0.1 == nil }.map(\.0)
+        guard !real.isEmpty else { return (playlists, []) }
+        return (real, pairs.compactMap { playlist, reason in reason.map { (playlist, $0) } })
+    }
+
+    /// The disc's titles plus every playlist the scan saw that is not one of them (AE#1255).
+    static func titlesAndInventory(_ scan: DiscReader.PlaylistScan, forcedStop: DiscPlaylistInventory.ScanStop? = nil)
+        -> (titles: [DiscTitle], inventory: DiscPlaylistInventory) {
+        let (pool, dropped) = titlePool(scan.parsed, reasons: scan.parsed.map(exclusionReason))
+        var excluded = scan.excluded
+        for (playlist, reason) in dropped {
+            guard let name = playlist.fileName else { continue }
+            excluded.append(ExcludedDiscPlaylist(playlist: name, reason: reason))
+        }
+        excluded.sort { $0.playlist < $1.playlist }
+        return (makeTitles(pool), DiscPlaylistInventory(excluded: excluded, scanStop: forcedStop ?? scan.stop))
+    }
+
+    private static func makeTitles(_ pool: [MPLSPlaylist]) -> [DiscTitle] {
+        pool.sorted { $0.durationTicks > $1.durationTicks }
             .enumerated()
             .map { index, playlist in
                 let chapters = playlist.chapterStartTicks.enumerated().map { i, start in
@@ -51,7 +87,11 @@ enum BDTitleSelector {
                                  bdClipCumulativeBeforeTicks: playlist.cumulativeBefore.count == playlist.clipIDs.count ? playlist.cumulativeBefore : nil,
                                  streamLanguages: playlist.streamLanguages,
                                  bdClipInTimes: playlist.inTimes.count == playlist.clipIDs.count ? playlist.inTimes : nil,
-                                 bdPlaylist: playlist.fileName)
+                                 bdClipOutTimes: playlist.outTimes.count == playlist.clipIDs.count ? playlist.outTimes : nil,
+                                 bdClipSTCIDs: playlist.stcIDs.count == playlist.clipIDs.count ? playlist.stcIDs : nil,
+                                 bdPlaylist: playlist.fileName,
+                                 bdConnectionConditions: playlist.connectionConditions.count == playlist.clipIDs.count ? playlist.connectionConditions : nil,
+                                 bdStreams: playlist.streams)
             }
     }
 
@@ -65,9 +105,18 @@ enum BDTitleSelector {
         let inT = playlist.inTimes
         let cumB = playlist.cumulativeBefore
         guard inT.count == playlist.clipIDs.count, cumB.count == playlist.clipIDs.count,
-              let first = inT.first else { return nil }
-        return inT.indices.map { k in
-            Int64(bitPattern: inT[k]) - Int64(bitPattern: first) - Int64(bitPattern: cumB[k])
+              !inT.isEmpty else { return nil }
+        return foldSubtractTicks(starts: inT, cumulativeBefore: cumB)
+    }
+
+    /// The fold offset of each play item from where it starts on its clip's clock and the title time
+    /// before it: `start[k] - start[0] - cumulativeBefore[k]`. The one place this formula lives; the
+    /// playlist's own numbers and the cut parts of AE#1169 both go through it.
+    static func foldSubtractTicks(starts: [UInt64], cumulativeBefore: [UInt64]) -> [Int64] {
+        guard let first = starts.first else { return [] }
+        return starts.indices.map { k in
+            Int64(bitPattern: starts[k]) - Int64(bitPattern: first)
+                - Int64(bitPattern: k < cumulativeBefore.count ? cumulativeBefore[k] : 0)
         }
     }
 }

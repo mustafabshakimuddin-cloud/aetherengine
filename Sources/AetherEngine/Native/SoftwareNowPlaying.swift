@@ -40,6 +40,9 @@ protocol SoftwareNowPlayingTransport: AnyObject {
     func pause()
     func togglePlayPause()
     func seek(to seconds: Double) async
+    /// A seek the engine makes on behalf of a remote command. `departure` is the position the target was
+    /// computed from, so the host sees where the skip started (AE#1088).
+    func seekFromRemoteCommand(to seconds: Double, departure: Double) async
     /// A play that arrives from the lock screen, Control Center or a remote. The engine reactivates its
     /// audio session first: the system may have deactivated it during the pause, and a player resumed on
     /// an inactive session stays silent.
@@ -47,15 +50,20 @@ protocol SoftwareNowPlayingTransport: AnyObject {
     func togglePlayPauseFromRemote()
     /// Next or previous track, answered by the host's handler.
     func performTrackCommand(next: Bool)
+    /// True while a pause command can only mean resume: the session is paused, yet the process still
+    /// plays audio the system counts, so tvOS sends the remote's Play/Pause button as `pause` (AE#1284).
+    var pauseCommandMeansPlay: Bool { get }
     /// The host's chance to answer a command itself. True: handled, the engine does nothing more.
     func interceptRemoteCommand(_ command: NowPlayingRemoteCommand) -> Bool
 }
 
 extension SoftwareNowPlayingTransport {
     func interceptRemoteCommand(_ command: NowPlayingRemoteCommand) -> Bool { false }
+    func seekFromRemoteCommand(to seconds: Double, departure: Double) async { await seek(to: seconds) }
     func playFromRemote() { play() }
     func togglePlayPauseFromRemote() { togglePlayPause() }
     func performTrackCommand(next: Bool) {}
+    var pauseCommandMeansPlay: Bool { false }
 }
 
 extension AetherEngine: SoftwareNowPlayingTransport {}
@@ -142,6 +150,11 @@ enum SoftwareNowPlayingPolicy {
 
     @MainActor
     static func perform(_ command: NowPlayingRemoteCommand, on transport: any SoftwareNowPlayingTransport) {
+        var command = command
+        if command == .pause, transport.pauseCommandMeansPlay {
+            EngineLog.emit("[NowPlaying] pause while paused with the Atmos stream held, resuming (AE#1284)", category: .engine)
+            command = .play
+        }
         if transport.interceptRemoteCommand(command) { return }
         switch command {
         case .play: transport.playFromRemote()
@@ -150,11 +163,13 @@ enum SoftwareNowPlayingPolicy {
         case .nextTrack: transport.performTrackCommand(next: true)
         case .previousTrack: transport.performTrackCommand(next: false)
         case .skip(let seconds):
-            let target = skipTarget(current: transport.currentTime, delta: seconds, duration: transport.duration)
-            Task { @MainActor in await transport.seek(to: target) }
+            let departure = transport.currentTime
+            let target = skipTarget(current: departure, delta: seconds, duration: transport.duration)
+            Task { @MainActor in await transport.seekFromRemoteCommand(to: target, departure: departure) }
         case .changePosition(let position):
+            let departure = transport.currentTime
             let target = skipTarget(current: position, delta: 0, duration: transport.duration)
-            Task { @MainActor in await transport.seek(to: target) }
+            Task { @MainActor in await transport.seekFromRemoteCommand(to: target, departure: departure) }
         }
     }
 

@@ -89,6 +89,16 @@ enum SubtitleOverlayDrainer {
         return end
     }
 
+    /// AE#1174: whether a tick the cap cut short runs again at once instead of on the next 0.5 s beat.
+    /// The cap alone is a ceiling of about 512 packets a second, and typeset ASS at 60 events a frame
+    /// needs about 1,440. Only while the cursor is short of `playhead + horizon`, so the rest of the
+    /// lead still fills over the beats as #271 intends. A batch stopped by a harvest hole or a window
+    /// decoded whole is not `capped`.
+    static func needsCatchUp(capped: Bool, lastDecodedPts: Double, playhead: Double,
+                             horizon: Double) -> Bool {
+        capped && lastDecodedPts < playhead + horizon
+    }
+
     /// #362: where a tick has to stop because the stored window has a hole the harvest is still
     /// filling, rather than a stretch the author left empty. Returns how many entries may decode,
     /// the position the hold is anchored on and the harvest sequence there, or nil when the window
@@ -173,16 +183,31 @@ enum SubtitleOverlayDrainer {
     /// the refill was about to harvest (reported: 50..68 s lost, the set at 71 s published at
     /// 44.86 s). The release lead already ends a hold exactly when its far side is due, and nothing
     /// before that is on screen, so a hole the harvest never closes costs no visible delay either.
+    ///
+    /// AE#1104: `resetFrom` is the window start when this tick is a reset, nil on a steady tick.
+    /// A reset checks the ground in front of its first entry too, from that start clamped at 0
+    /// like every reader's read start. A backward seek past the
+    /// session's earliest reading leaves the store holding only what an earlier run read further
+    /// on, so the first stored entry is that island and the stretch from the window start to it is
+    /// unread. Decoding the island put the cursor on its far side, and the cues the readers then
+    /// found from the landing on were stored behind the cursor and never decoded (reported: opened
+    /// at 46.2 s, sought to 0, the cues from 7.25 to 25.25 s never arrived). Only where the ledger
+    /// speaks: harvest order has no pair to compare at a window boundary.
     static func harvestGapStep(count: Int, ptsAt: (Int) -> Double,
                                sequenceAt: (Int) -> UInt64,
                                held: HarvestGapHold?,
                                resumeFrom: (pts: Double, sequence: UInt64)?,
-                               isReset: Bool, releaseAt: Double,
+                               resetFrom: Double?, releaseAt: Double,
                                isRead: ((Double, Double) -> Bool)?) -> (decodeEnd: Int, hold: HarvestGapHold?) {
+        let isReset = resetFrom != nil
         if let held, !isReset, count > 0, ptsAt(0) > releaseAt,
            !harvestGapHoldResumes(firstSequence: sequenceAt(0), heldSequence: held.sequence,
                                   firstPts: ptsAt(0), heldAt: held.at, isRead: isRead) {
             return (0, held)
+        }
+        if let resetFrom, let isRead, count > 0, ptsAt(0) > releaseAt {
+            let from = max(0, resetFrom)
+            if !isRead(from, ptsAt(0)) { return (0, HarvestGapHold(at: from, sequence: 0)) }
         }
         if let cut = harvestGapCut(count: count, ptsAt: ptsAt, sequenceAt: sequenceAt,
                                    resumeFrom: isReset ? nil : resumeFrom,

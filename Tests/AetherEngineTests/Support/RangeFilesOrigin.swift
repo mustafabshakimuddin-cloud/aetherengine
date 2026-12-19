@@ -26,6 +26,8 @@ final class RangeFilesOrigin: @unchecked Sendable {
     private var _stopped = false
     private var _ignoresRange = false
     private var _stalled: Set<String> = []
+    private var _cuts: [String: Int] = [:]
+    private var _holds: [String: Int] = [:]
 
     init?() {
         guard let listener = LoopbackListener(backlog: 32) else { return nil }
@@ -49,6 +51,23 @@ final class RangeFilesOrigin: @unchecked Sendable {
     func stall(_ path: String) {
         lock.withLock { _ = _stalled.insert(path) }
     }
+
+    /// The next `count` ranged answers on `path` that do not start at byte 0 announce the whole range
+    /// and send only its first half before the connection closes: a body cut off part-way. Whether the
+    /// client is handed the half before it sees the early end is up to its network stack.
+    func cutOff(_ path: String, count: Int = 1) {
+        lock.withLock { _cuts[path, default: 0] += count }
+    }
+
+    /// An answer on `path` that starts before byte `offset` announces its whole range, sends the bytes up
+    /// to `offset` and then holds the connection open without a FIN, until the client closes it or
+    /// `stop()`. A reader on it parks inside a read there. Answers from `offset` on are served whole.
+    func hold(_ path: String, at offset: Int) {
+        lock.withLock { _holds[path] = offset }
+    }
+
+    /// Cuts asked for with `cutOff` and not made yet.
+    var cutsLeft: Int { lock.withLock { _cuts.values.reduce(0, +) } }
 
     var requests: [Request] { lock.withLock { _requests } }
 
@@ -102,9 +121,9 @@ final class RangeFilesOrigin: @unchecked Sendable {
             headers[line[..<colon].lowercased()] =
                 line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
         }
-        let (file, ignoresRange, stalled) = lock.withLock { () -> (File?, Bool, Bool) in
+        let (file, ignoresRange, stalled, hold) = lock.withLock { () -> (File?, Bool, Bool, Int?) in
             _requests.append(Request(path: path, range: headers["range"], headers: headers))
-            return (_files[path], _ignoresRange, _stalled.contains(path))
+            return (_files[path], _ignoresRange, _stalled.contains(path), _holds[path])
         }
         if stalled {
             while recv(fd, &chunk, chunk.count, 0) > 0 {}
@@ -132,11 +151,22 @@ final class RangeFilesOrigin: @unchecked Sendable {
             }
         }
         let body = size == 0 ? Data() : file.data.subdata(in: start..<(end + 1))
+        let cut = partial && start > 0 && body.count > 1 && lock.withLock { () -> Bool in
+            guard let left = _cuts[path], left > 0 else { return false }
+            _cuts[path] = left - 1
+            return true
+        }
         var head = partial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n"
         head += "Content-Type: \(file.contentType)\r\nContent-Length: \(body.count)\r\n"
         if partial { head += "Content-Range: bytes \(start)-\(end)/\(size)\r\n" }
         head += "Accept-Ranges: bytes\r\nConnection: close\r\n\r\n"
-        send(fd, Data(head.utf8) + (method == "HEAD" ? Data() : body))
+        if let hold, method != "HEAD", start < hold, end >= hold {
+            send(fd, Data(head.utf8) + body.prefix(hold - start))
+            while recv(fd, &chunk, chunk.count, 0) > 0 {}
+            return
+        }
+        send(fd, Data(head.utf8) + (method == "HEAD" ? Data() : cut ? body.prefix(body.count / 2) : body))
+
     }
 
     private func send(_ fd: Int32, _ data: Data) {
