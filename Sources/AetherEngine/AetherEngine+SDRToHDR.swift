@@ -68,6 +68,30 @@ extension AetherEngine {
             stageFailedEarlier: { SDRToHDRFailureMemory.contains($0, frameRate: frameRate) })
     }
 
+    /// Whether this session took the SDR to HDR route, so `setSDRToHDREnabled(_:)` switches it in place.
+    public var sdrToHDRArmed: Bool { sourceSDRToHDRPlan != nil && sourceSDRToHDRDisabled == nil }
+
+    /// Switches the SDR to HDR expansion on or off on the playing picture, with a short fade and no
+    /// reload. The signal to the display stays HDR either way (off sends the picture exactly as SDR
+    /// inside it), so a TV does not switch mode. Returns false, changing nothing, when this session did
+    /// not take the route: load (or `reloadAtCurrentPosition`) with `LoadOptions.sdrToHDR` set for that.
+    @discardableResult
+    public func setSDRToHDREnabled(_ enabled: Bool) -> Bool {
+        guard sdrToHDRArmed else { return false }
+        setLoadedSDRToHDREnabled(enabled)
+        #if !targetEnvironment(simulator)
+        if #available(tvOS 26, iOS 26, macOS 26, visionOS 26, *),
+           let stage = softwareHost?.frameInverseToneMapper as? FrameInverseToneMapper {
+            stage.enabled = enabled
+        }
+        #endif
+        if let plan = sourceSDRToHDRPlan, activeSDRToHDR != nil {
+            activeSDRToHDR = SDRToHDRStatus(plan: plan, enabled: enabled)
+        }
+        EngineLog.emit("[SDRToHDR] switched \(enabled ? "on" : "off") in place", category: .engine)
+        return true
+    }
+
     /// Connects the stage `host`'s load built to `activeSDRToHDR`, catching up on what it did before the
     /// handler existed. A disable is latched for the session (`sourceSDRToHDRDisabled`), so no later host
     /// builds the stage again; frames then play as SDR on the same host, with no reload.

@@ -41,13 +41,18 @@ public struct SDRToHDROptions: Sendable, Equatable, Hashable {
     /// 100 nit of PQ at SDR white (EDR 1.0), so a Mac, iPhone or iPad passes 100 to keep the picture's
     /// mid-tones exactly as bright as the SDR original.
     public var referenceWhiteNits: Double
+    /// Whether the conversion starts on. Off still takes the route (software path, HDR signal), with the
+    /// picture sent exactly as SDR inside it, so `AetherEngine.setSDRToHDREnabled(_:)` can switch it on
+    /// and off on the playing picture without a reload.
+    public var enabled: Bool
 
     public init(output: SDRToHDROutputFormat = .automatic, strength: SDRToHDRStrength = .standard,
-                displayPeakNits: Double = 1000, referenceWhiteNits: Double = 203) {
+                displayPeakNits: Double = 1000, referenceWhiteNits: Double = 203, enabled: Bool = true) {
         self.output = output
         self.strength = strength
         self.displayPeakNits = displayPeakNits
         self.referenceWhiteNits = referenceWhiteNits
+        self.enabled = enabled
     }
 }
 
@@ -70,8 +75,11 @@ public struct SDRToHDRStatus: Sendable, Equatable {
     /// Set when the conversion switched itself off mid-session (repeated failures or a sustained overrun
     /// of the frame budget); frames are then delivered as SDR.
     public let disabledReason: String?
+    /// Whether the expansion is switched on (`setSDRToHDREnabled(_:)`); off sends the picture as SDR.
+    public let enabled: Bool
 
-    init(plan: SDRToHDRPlan, disabledReason: String? = nil) {
+    init(plan: SDRToHDRPlan, disabledReason: String? = nil, enabled: Bool = true) {
+        self.enabled = enabled
         signal = plan.signal
         strength = plan.strength
         referenceWhiteNits = plan.curve.referenceWhiteNits

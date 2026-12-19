@@ -99,6 +99,14 @@ struct SDRToHDRTests {
         #expect(Self.decide(caps: Self.sdrTV).hostNote == SDRToHDRRouteDecision.Reason.displayNoHDR.text)
     }
 
+    @Test func optionsStartEnabledAndStatusCarriesTheSwitch() {
+        #expect(SDRToHDROptions().enabled)
+        guard let plan = Self.decide(options: SDRToHDROptions(enabled: false)).plan else {
+            Issue.record("an option that starts off still takes the route"); return
+        }
+        #expect(!SDRToHDRStatus(plan: plan, enabled: false).enabled)
+    }
+
     @Test func rebuildKeepsTheDisable() {
         guard let plan = Self.decide().plan else { Issue.record("no plan"); return }
         let disabled = SDRToHDRStatus(plan: plan, disabledReason: "over budget")

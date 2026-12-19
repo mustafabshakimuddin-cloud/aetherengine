@@ -2831,6 +2831,9 @@ public final class AetherEngine: ObservableObject {
     /// which is the same defect `matchContentEnabled` had before the replay existed.
     func setLoadedTeletextPage(_ page: Int?) { loadedOptions.teletextPage = page }
 
+    /// Reel fork: the SDR to HDR switch, kept where the session's own rebuilds replay it from.
+    func setLoadedSDRToHDREnabled(_ enabled: Bool) { loadedOptions.sdrToHDR?.enabled = enabled }
+
     /// AE#464: the third narrow write into `loadedOptions`, same reason as the teletext page. The
     /// value has to live where the session's own rebuilds replay it from, or a lip-sync correction
     /// would be lost at the next audio-track switch or background return.

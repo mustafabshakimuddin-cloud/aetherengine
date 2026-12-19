@@ -2120,6 +2120,7 @@ extension AetherEngine {
             sessionPlan: sourceSDRToHDRPlan, optionOn: loadedOptions.sdrToHDR != nil,
             disabled: sourceSDRToHDRDisabled)
         host.sdrToHDRPlan = sdrToHDRRebuild.plan
+        host.sdrToHDREnabled = loadedOptions.sdrToHDR?.enabled ?? true
         host.elType = elType ?? sourceElType
         host.objectAudioRendering = loadedOptions.objectAudioRendering
         host.rendersDTSXObjectAudio = loadedOptions.rendersDTSXObjectAudio

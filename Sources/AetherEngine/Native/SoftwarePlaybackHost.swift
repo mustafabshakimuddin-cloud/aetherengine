@@ -229,6 +229,8 @@ final class SoftwarePlaybackHost {
 
     /// Reel fork: set by the load before `load(demuxer:...)`; non-nil converts every decoded SDR frame to HDR.
     var sdrToHDRPlan: SDRToHDRPlan?
+    /// Whether the stage built for `sdrToHDRPlan` starts with the expansion on.
+    var sdrToHDREnabled = true
 
     /// The stage built for the SDR to HDR plan (a `FrameInverseToneMapper`), nil when none was. Typed
     /// loosely for the same reason as `frameUpscaler`.
@@ -1251,7 +1253,7 @@ final class SoftwarePlaybackHost {
             #if !targetEnvironment(simulator)
             if #available(tvOS 26, iOS 26, macOS 26, visionOS 26, *) {
                 let interval = frameRate.flatMap { $0.isFinite && $0 > 0 ? 1 / $0 : nil } ?? 1.0 / 25
-                let stage = FrameInverseToneMapper(plan: plan, frameInterval: interval)
+                let stage = FrameInverseToneMapper(plan: plan, frameInterval: interval, enabled: sdrToHDREnabled)
                 frameInverseToneMapper = stage
                 let pipeline = makeFramePipeline(handler) { buffer, pts, _ in stage.begin(buffer, pts: pts) }
                 framePipeline = pipeline

@@ -56,11 +56,24 @@ final class FrameInverseToneMapper: @unchecked Sendable {
     var delivered: SDRToHDRStatus? { stateLock.lock(); defer { stateLock.unlock() }; return _delivered }
     var stats: Stats { stateLock.lock(); defer { stateLock.unlock() }; return _stats }
 
+    /// Switches the expansion on or off on the playing picture. The change fades over
+    /// `Self.fadeSeconds`; the output stays an HDR signal either way, so the display does not switch mode.
+    var enabled: Bool {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _enabled }
+        set { stateLock.lock(); _enabled = newValue; stateLock.unlock() }
+    }
+
+    /// How long a switch fades, in seconds.
+    static let fadeSeconds = 0.35
+
     private let stateLock = NSLock()
     private var _onEvent: (@Sendable (Event) -> Void)?
     private var _disabledReason: String?
     private var _delivered: SDRToHDRStatus?
     private var _stats = Stats()
+    private var _enabled: Bool
+    /// How far the expansion is applied, 0 (SDR) to 1, moving toward `enabled` a frame at a time.
+    private var amount: Float
 
     private let processLock = NSLock()
     private let device: MTLDevice?
@@ -78,8 +91,11 @@ final class FrameInverseToneMapper: @unchecked Sendable {
     private var isDisabled = false
     private var backgroundRefusalNoted = false
 
-    init(plan: SDRToHDRPlan, frameInterval: Double, device: MTLDevice? = MTLCreateSystemDefaultDevice()) {
+    init(plan: SDRToHDRPlan, frameInterval: Double, enabled: Bool = true,
+         device: MTLDevice? = MTLCreateSystemDefaultDevice()) {
         self.plan = plan
+        _enabled = enabled
+        amount = enabled ? 1 : 0
         self.device = device
         queue = device?.makeCommandQueue()
         configuredInterval = frameInterval
@@ -129,7 +145,7 @@ final class FrameInverseToneMapper: @unchecked Sendable {
             attach(from: input, to: output)
             lastPassThroughNote = nil
             let delivered = UncheckedSendable(output)
-            let status = SDRToHDRStatus(plan: plan)
+            let status = SDRToHDRStatus(plan: plan, enabled: enabled)
             return .gpu(work) { [weak self] holdMs in
                 self?.complete(work, output: delivered.value, status: status, holdMs: holdMs)
             }
@@ -149,10 +165,13 @@ final class FrameInverseToneMapper: @unchecked Sendable {
         let videoRange = format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
             || format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
         frameIndex &+= 1
+        let target: Float = enabled ? 1 : 0
+        let step = Float(max(frameInterval, 0.001) / Self.fadeSeconds)
+        amount = target > amount ? min(target, amount + step) : max(target, amount - step)
         var params = SDRToHDRKernelParams(
             plan: plan, picture: picture, mapWidth: res.mapWidth, mapHeight: res.mapHeight, block: res.block,
             frameIndex: frameIndex, tenBit: tenBit, videoRange: videoRange, matrix: UpscaleMatrix.of(input),
-            primaries: SDRToHDRPrimaries.of(input), frameInterval: frameInterval)
+            primaries: SDRToHDRPrimaries.of(input), frameInterval: frameInterval, amount: amount)
 
         var pooled: CVPixelBuffer?
         let status = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, res.pool, &pooled)
@@ -404,6 +423,8 @@ struct SDRToHDRKernelParams {
     var referenceWhite: Float, knee: Float, kneePQ: Float, whitePQ: Float
     var highlightPeak: Float, areaPeak: Float, saturation: Float
     var debandThreshold: Float, frameInterval: Float
+    /// 0 sends the picture as SDR inside the HDR signal, 1 fully expanded (a fade passes between).
+    var amount: Float
 
     /// About 120 blocks across: 8 px below 1280 wide, 16 to 2560, 32 above.
     static func block(forWidth width: Int) -> Int {
@@ -412,7 +433,7 @@ struct SDRToHDRKernelParams {
 
     init(plan: SDRToHDRPlan, picture: FrameUpscaler.PictureRegion, mapWidth: Int, mapHeight: Int, block: Int,
          frameIndex: UInt32, tenBit: Bool, videoRange: Bool, matrix: UpscaleMatrix, primaries: SDRToHDRPrimaries,
-         frameInterval: Double) {
+         frameInterval: Double, amount: Float = 1) {
         originX = UInt32(picture.x); originY = UInt32(picture.y)
         width = UInt32(picture.width); height = UInt32(picture.height)
         self.mapWidth = UInt32(mapWidth); self.mapHeight = UInt32(mapHeight)
@@ -437,6 +458,7 @@ struct SDRToHDRKernelParams {
         // In Y' (0...1) units: just under two 8-bit codes, one 10-bit code and a half.
         debandThreshold = tenBit ? 1.5 / 876 : 1.8 / 219
         self.frameInterval = Float(frameInterval)
+        self.amount = min(max(amount, 0), 1)
     }
 }
 
@@ -502,6 +524,7 @@ enum SDRToHDRShaderSource {
         float referenceWhite; float knee; float kneePQ; float whitePQ;
         float highlightPeak; float areaPeak; float saturation;
         float debandThreshold; float frameInterval;
+        float amount;
     };
 
     struct SDRToHDRState { float logMean; float apl; uint initialized; float pad; };
@@ -655,7 +678,7 @@ enum SDRToHDRShaderSource {
                 flat = flat && abs(yt - y) < p.debandThreshold && all(abs(ct - c) < float2(p.debandThreshold));
                 ySum += yt; cSum += ct;
             }
-            if (flat) { y = (y + ySum) * 0.2; c = (c + cSum) * 0.2; }
+            if (flat) { y = mix(y, (y + ySum) * 0.2, p.amount); c = mix(c, (c + cSum) * 0.2, p.amount); }
 
             float3 lin = powr(sdrToRGB(y, c, p), float3(2.4));
             float3 w = max(float3(dot(r0, lin), dot(r1, lin), dot(r2, lin)), float3(0.0));
@@ -682,7 +705,7 @@ enum SDRToHDRShaderSource {
             float specular = smoothstep(1.15, 2.2, lum / max(local, 0.001));
             float peak = mix(areaPeak, p.highlightPeak, specular);
 
-            float outNits = sdrExpand(lum, peak, p);
+            float outNits = mix(lum * p.referenceWhite, sdrExpand(lum, peak, p), p.amount);
             float gain = outNits / max(lum * p.referenceWhite, 0.000001);
             float3 n = w * (p.referenceWhite * gain);
 
@@ -692,7 +715,7 @@ enum SDRToHDRShaderSource {
             float dh = abs(hue - 2.147);
             dh = min(dh, 6.2831853 - dh);
             float skin = exp(-(dh * dh) / 0.245);
-            float sat = 1.0 + p.saturation * hw * (1.0 - skin);
+            float sat = 1.0 + p.saturation * hw * (1.0 - skin) * p.amount;
             float L = dot(n, kLum2020);
             n = max(L + (n - L) * sat, float3(0.0));
 
