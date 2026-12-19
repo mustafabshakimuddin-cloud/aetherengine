@@ -16,7 +16,7 @@ the public-API contract.
   takes it: a GPU inverse tone map that keeps SDR white at 203 nit, lifts only the highlights (small ones
   further than large bright areas), keeps hue, protects skin tones and debands before it stretches. tvOS asks
   the TV for the HDR format through the display criteria; macOS and iOS use EDR. Status is published as
-  `$activeSDRToHDR`. See [`sdrToHDR`](docs/api.md#sdrtohdr).
+  `$activeSDRToHDR`, and why it did not run as `$sdrToHDRRouteNote`. See [`sdrToHDR`](docs/api.md#sdrtohdr).
 
 ## [7.70.0] - 2026-11-17
 

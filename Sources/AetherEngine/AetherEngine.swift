@@ -1317,6 +1317,10 @@ public final class AetherEngine: ObservableObject {
     /// switches itself off, nil when it is not running; cleared with the session.
     @Published public internal(set) var activeSDRToHDR: SDRToHDRStatus?
 
+    /// Reel fork: why `LoadOptions.sdrToHDR` did not take this session, in a short sentence for a
+    /// diagnostics screen; nil when it was taken or was not asked for. Cleared with the session.
+    @Published public internal(set) var sdrToHDRRouteNote: String?
+
     /// #288: the native-path counterpart of `softwarePiPSource.layer`. `AVPictureInPictureController`
     /// wants the layer, not the player, so a host presenting its own PiP on the native path (tvOS has
     /// no reachable AVKit affordance behind suppressed chrome) cannot get there from `currentAVPlayer`.
@@ -6354,15 +6358,19 @@ public final class AetherEngine: ObservableObject {
             if sourceUpscalePlan != nil {
                 sdrToHDRDecision = .notTaken(.upscaleRequested)
             } else {
-                if !panelRoutingSettled { try await settlePanelRouting(ownsProbe: true) }
+                if Self.sdrToHDRConfirmsOnSettledPanel, !panelRoutingSettled {
+                    try await settlePanelRouting(ownsProbe: true)
+                }
                 sdrToHDRDecision = sdrToHDRDecision.confirmed(panelTakesHDR: Self.sdrToHDRPanelTakesHDR(
-                    routingPanelHDR: routingPanelHDR, matchContentEnabled: options.matchContentEnabled))
+                    routingPanelHDR: routingPanelHDR, matchContentEnabled: options.matchContentEnabled,
+                    displayEligibleForHDR: observedDisplayCaps.supportsHDR))
             }
         }
         if let line = sdrToHDRDecision.logLine {
             EngineLog.emit(line, category: .engine)
         }
         sourceSDRToHDRPlan = sdrToHDRDecision.plan
+        sdrToHDRRouteNote = sdrToHDRDecision.hostNote
         if sourceSDRToHDRPlan != nil { useSoftwarePath = true }
         // TEST-ONLY: forces SW path for aetherctl live --sw; unset in shipping builds.
         if Self.forceSoftwarePathForTesting {
@@ -9123,6 +9131,7 @@ public final class AetherEngine: ObservableObject {
         activeUpscale = nil
         activeVideoProcessing = nil
         activeSDRToHDR = nil
+        sdrToHDRRouteNote = nil
         decodedVideoFormat = nil
         // #314: same detach on the software path, where the outgoing renderer's decode thread is what
         // can still hand a frame over while the next host comes up.

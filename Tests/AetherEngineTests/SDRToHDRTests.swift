@@ -85,6 +85,12 @@ struct SDRToHDRTests {
         #expect(Self.decide().plan?.videoFormat == .hdr10)
     }
 
+    @Test func hostNoteSaysWhyItDidNotRun() {
+        #expect(Self.decide().hostNote == nil)
+        #expect(Self.decide(options: nil).hostNote == nil)
+        #expect(Self.decide(caps: Self.sdrTV).hostNote == SDRToHDRRouteDecision.Reason.displayNoHDR.text)
+    }
+
     @Test func rebuildKeepsTheDisable() {
         guard let plan = Self.decide().plan else { Issue.record("no plan"); return }
         let disabled = SDRToHDRStatus(plan: plan, disabledReason: "over budget")

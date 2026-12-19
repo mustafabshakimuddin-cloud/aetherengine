@@ -307,6 +307,12 @@ enum SDRToHDRRouteDecision: Equatable {
         return nil
     }
 
+    /// `AetherEngine.sdrToHDRRouteNote`: the reason it was not taken, nil when taken or not asked for.
+    var hostNote: String? {
+        if case let .notTaken(reason) = self, reason != .preferenceOff { return reason.text }
+        return nil
+    }
+
     var logLine: String? {
         switch self {
         case .notTaken(.preferenceOff):

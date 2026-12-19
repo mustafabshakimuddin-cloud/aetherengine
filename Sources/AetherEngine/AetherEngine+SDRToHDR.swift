@@ -6,14 +6,26 @@ import AetherLibavutil
 /// probe and the display once per load; the published status follows the stage's own events.
 extension AetherEngine {
 
-    /// Whether the settled panel shows what the stage sends. On tvOS that takes Match Dynamic Range: with
-    /// it off the TV stays in SDR and would only tone map the converted picture back down. macOS and iOS
-    /// composite HDR per layer (EDR), so the route's own answer stands.
-    nonisolated static func sdrToHDRPanelTakesHDR(routingPanelHDR: Bool, matchContentEnabled: Bool) -> Bool {
+    /// Whether the panel shows what the stage sends. On tvOS that is the settled panel's answer, and it
+    /// takes Match Dynamic Range: with it off the TV stays in SDR and would only tone map the converted
+    /// picture back down. macOS and iOS composite HDR per layer (EDR), so the display's own eligibility
+    /// answers; the HDR-master refusal latch behind `routingPanelHDR` is about AVPlayer's HLS route and
+    /// says nothing about a software-path layer.
+    nonisolated static func sdrToHDRPanelTakesHDR(routingPanelHDR: Bool, matchContentEnabled: Bool,
+                                                  displayEligibleForHDR: Bool) -> Bool {
         #if os(tvOS)
         return routingPanelHDR && matchContentEnabled
         #else
-        return routingPanelHDR
+        return displayEligibleForHDR
+        #endif
+    }
+
+    /// Whether the confirmation reads the settled panel, which means waiting for it (tvOS only).
+    nonisolated static var sdrToHDRConfirmsOnSettledPanel: Bool {
+        #if os(tvOS)
+        return true
+        #else
+        return false
         #endif
     }
 
@@ -30,7 +42,11 @@ extension AetherEngine {
         if let stream = videoStream, let cp = stream.pointee.codecpar {
             width = Int(cp.pointee.width)
             height = Int(cp.pointee.height)
+            // An HDR file whose transfer is left unspecified must not be converted a second time: BT.2020
+            // primaries or HDR10 metadata in the container mark it as HDR whatever the transfer says.
             isSDR = UpscaleRouteDecision.isSDR(colorTransfer: cp.pointee.color_trc)
+                && cp.pointee.color_primaries != AVCOL_PRI_BT2020
+                && HDR10StaticMetadataSEI.fromCodedSideData(cp).isEmpty
             isFourTwoZero = UpscaleRouteDecision.isEightBit420(
                     pixelFormat: cp.pointee.format, bitsPerRawSample: cp.pointee.bits_per_raw_sample)
                 || UpscaleRouteDecision.isTenBit420(
