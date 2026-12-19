@@ -105,7 +105,7 @@ final class FrameInverseToneMapper: @unchecked Sendable {
     func process(_ input: CVPixelBuffer, pts: CMTime) -> CVPixelBuffer? {
         let start = DispatchTime.now().uptimeNanoseconds
         switch begin(input, pts: pts) {
-        case .passThrough, .later: return nil
+        case .passThrough, .later, .drop: return nil
         case let .ready(output): return output
         case let .gpu(work, complete):
             work.commandBuffer.commit()
@@ -440,7 +440,9 @@ struct SDRToHDRKernelParams {
         self.block = UInt32(block); self.frameIndex = frameIndex
         hlg = plan.signal == .hlg ? 1 : 0
         tenBitInput = tenBit ? 1 : 0
-        let color = FrameChainColorParams(tenBit: tenBit, videoRange: videoRange, matrix: matrix, origin: (0, 0))
+        // Only the code range and the matrix are read here; this stage's shader sites chroma itself.
+        let color = FrameChainColorParams(tenBit: tenBit, videoRange: videoRange, matrix: matrix, siting: .left,
+                                          origin: (0, 0))
         codeScale = color.codeScale; yOffset = color.yOffset; yRange = color.yRange
         cOffset = color.cOffset; cRange = color.cRange; kr = color.kr; kb = color.kb
         let m = primaries.toBT2020.map { Float($0) }
