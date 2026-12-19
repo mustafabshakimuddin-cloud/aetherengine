@@ -2995,12 +2995,13 @@ options.sdrToHDR = SDRToHDROptions(output: .automatic, strength: .standard, disp
 
 - `output`: `.automatic` sends HDR10 when the display takes it, else HLG; `.hdr10` and `.hlg` ask for one. Dolby Vision is never made, because it needs per-scene metadata a converted picture does not have; a Dolby Vision display takes HDR10.
 - `strength` (`SDRToHDRStrength`): `.subtle`, `.standard` or `.strong`.
-- `displayPeakNits`: the display's peak. tvOS does not report a TV's, so 1000 is a fair default there; on macOS pass the HDR headroom of the screen the window is on times SDR white. Clamped to 400 to 4000, and to 1000 for HLG.
+- `displayPeakNits`: the display's peak. tvOS does not report a TV's, so 1000 is a fair default there; on macOS, iOS and iPadOS pass the potential EDR headroom of the screen the picture is on times `referenceWhiteNits`, so the highlights scale with each screen. Clamped to twice SDR white at least and 4000 at most, and to 1000 for HLG.
+- `referenceWhiteNits`: where SDR white lands. 203 (BT.2408, the default) for a TV in HDR mode; 100 on Apple's EDR displays, which show 100 nit of PQ at SDR white, so mid-tones stay exactly as bright as the SDR original.
 
 **What it does.** Every decoded frame runs an inverse tone map on the GPU (`FrameInverseToneMapper`, three kernels on one command buffer):
 
 - the frame is decoded with BT.1886 (gamma 2.4) and moved from its own primaries (BT.709, EBU or SMPTE C) into BT.2020 without stretching the gamut;
-- SDR white lands at 203 nit (BT.2408), and everything below the knee (0.42 to 0.60 of SDR white, by strength) keeps its SDR brightness, so faces, mid-tones and shadows look as graded;
+- SDR white lands at `referenceWhiteNits` (203 nit by default, BT.2408), and everything below the knee (0.42 to 0.60 of SDR white, by strength) keeps its SDR brightness, so faces, mid-tones and shadows look as graded;
 - above the knee a monotone curve in the PQ domain lifts the highlights. How far depends on the pixel: one well above its neighbourhood (a lamp, a reflection) goes up to the highlight peak, a large bright area (a sky, a white wall) to a lower area peak, so nothing glows. The neighbourhood is a block-average luminance map upsampled joint-bilaterally, which keeps edges from haloing. A bright scene lowers the area peak further, smoothed over about half a second and reset on a scene cut;
 - the gain is applied to all three channels, so hue and saturation are kept. Expanded highlights get a little chroma back, except on skin hues, and a channel past the peak is pulled toward the pixel's luminance rather than clipped;
 - 8-bit steps in flat areas are smoothed before they are stretched (a flash3kyuu-style deband), and the 10-bit output is dithered;
@@ -3008,9 +3009,11 @@ options.sdrToHDR = SDRToHDROptions(output: .automatic, strength: .standard, disp
 
 | Strength | Knee | Highlight peak | Area peak |
 |---|---|---|---|
-| `.subtle` | 0.60 | 600 nit (or the display's) | 305 nit |
-| `.standard` | 0.50 | 1000 nit (or the display's) | 406 nit |
-| `.strong` | 0.42 | the display's peak | 528 nit |
+| `.subtle` | 0.60 | 2.95 x SDR white (or the display's peak) | 1.5 x SDR white |
+| `.standard` | 0.50 | the display's peak, at most 10 x SDR white | 2 x SDR white |
+| `.strong` | 0.42 | the display's peak | 2.6 x SDR white |
+
+At the default 203 nit white on a 1000 nit TV that is 599 / 1000 / 1000 nit for highlights and 305 / 406 / 528 nit for areas.
 
 On tvOS the display criteria ask the TV for the HDR format, so Match Dynamic Range has to be on, and the route is confirmed on the settled panel. On macOS and iOS the display layer goes into EDR, and the display's HDR eligibility confirms the route. The route forces the software path, with the same costs as the picture processing above. Status is published as `$activeSDRToHDR`.
 

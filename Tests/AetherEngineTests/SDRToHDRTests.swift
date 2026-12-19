@@ -28,7 +28,7 @@ struct SDRToHDRTests {
     @Test func curveKeepsSDRBelowTheKneeAndReachesThePeak() {
         for strength in SDRToHDRStrength.allCases {
             let curve = SDRToHDRCurve(strength: strength, displayPeakNits: 1000, signal: .hdr10)
-            let white = SDRToHDRCurve.referenceWhiteNits
+            let white = curve.referenceWhiteNits
             #expect(abs(curve.nits(relative: curve.kneeRelative * 0.9, peakNits: curve.highlightPeakNits)
                         - curve.kneeRelative * 0.9 * white) < 0.01)
             #expect(abs(curve.nits(relative: 1, peakNits: curve.highlightPeakNits) - curve.highlightPeakNits) < 1)
@@ -48,7 +48,15 @@ struct SDRToHDRTests {
         let hlg = SDRToHDRCurve(strength: .strong, displayPeakNits: 1600, signal: .hlg)
         #expect(hlg.highlightPeakNits == 1000)
         let dim = SDRToHDRCurve(strength: .standard, displayPeakNits: 100, signal: .hdr10)
-        #expect(dim.highlightPeakNits == SDRToHDRCurve.minimumDisplayPeakNits)
+        #expect(dim.highlightPeakNits == 2 * SDRToHDRCurve.defaultReferenceWhiteNits)
+        // An EDR screen: SDR white at 100 nit and a peak of eight times that, which standard reaches.
+        let edr = SDRToHDRCurve(strength: .standard, displayPeakNits: 800, signal: .hdr10, referenceWhiteNits: 100)
+        #expect(edr.highlightPeakNits == 800 && edr.areaPeakNits == 200)
+        #expect(SDRToHDRCurve(strength: .subtle, displayPeakNits: 800, signal: .hdr10,
+                              referenceWhiteNits: 100).highlightPeakNits == 295)
+        #expect(SDRToHDRCurve(strength: .strong, displayPeakNits: 800, signal: .hdr10,
+                              referenceWhiteNits: 100).highlightPeakNits == 800)
+        #expect(abs(edr.nits(relative: 0.3, peakNits: edr.highlightPeakNits) - 30) < 0.01)
     }
 
     @Test func pqRoundTrips() {

@@ -19,11 +19,11 @@ public enum SDRToHDROutputFormat: String, Sendable, Equatable, Hashable, CaseIte
 
 /// How far `LoadOptions.sdrToHDR` expands highlights.
 public enum SDRToHDRStrength: String, Sendable, Equatable, Hashable, CaseIterable {
-    /// Highlights up to 600 nit, large bright areas up to about 300 nit.
+    /// Highlights up to three times SDR white, large bright areas up to 1.5 times.
     case subtle
-    /// Highlights up to 1000 nit, large bright areas up to about 400 nit.
+    /// Highlights up to the display's peak (at most ten times SDR white), large bright areas up to twice.
     case standard
-    /// Highlights up to the display's peak, large bright areas up to about 530 nit.
+    /// Highlights up to the display's peak, large bright areas up to 2.6 times SDR white.
     case strong
 }
 
@@ -32,16 +32,22 @@ public struct SDRToHDROptions: Sendable, Equatable, Hashable {
     /// The signal to send. `.automatic` picks HDR10, else HLG.
     public var output: SDRToHDROutputFormat
     public var strength: SDRToHDRStrength
-    /// The display's peak in nit, 400 to 4000. tvOS does not report a TV's peak, so the host passes a
-    /// typical 1000 there and the TV fits the rest; on a Mac or iPhone, the peak of the screen the
-    /// picture is on. An HLG signal is mapped for a 1000 nit reference display whatever this says.
+    /// The display's peak in nit, from twice SDR white to 4000. tvOS does not report a TV's peak, so the
+    /// host passes a typical 1000 there and the TV fits the rest; on a Mac, iPhone or iPad, the peak of
+    /// the screen the picture is on (its potential EDR headroom times `referenceWhiteNits`). An HLG
+    /// signal is mapped for a 1000 nit reference display whatever this says.
     public var displayPeakNits: Double
+    /// Where SDR white lands, in nit. 203 (BT.2408) for a TV in HDR mode. Apple's EDR displays show
+    /// 100 nit of PQ at SDR white (EDR 1.0), so a Mac, iPhone or iPad passes 100 to keep the picture's
+    /// mid-tones exactly as bright as the SDR original.
+    public var referenceWhiteNits: Double
 
     public init(output: SDRToHDROutputFormat = .automatic, strength: SDRToHDRStrength = .standard,
-                displayPeakNits: Double = 1000) {
+                displayPeakNits: Double = 1000, referenceWhiteNits: Double = 203) {
         self.output = output
         self.strength = strength
         self.displayPeakNits = displayPeakNits
+        self.referenceWhiteNits = referenceWhiteNits
     }
 }
 
@@ -68,7 +74,7 @@ public struct SDRToHDRStatus: Sendable, Equatable {
     init(plan: SDRToHDRPlan, disabledReason: String? = nil) {
         signal = plan.signal
         strength = plan.strength
-        referenceWhiteNits = SDRToHDRCurve.referenceWhiteNits
+        referenceWhiteNits = plan.curve.referenceWhiteNits
         highlightPeakNits = plan.curve.highlightPeakNits
         areaPeakNits = plan.curve.areaPeakNits
         self.disabledReason = disabledReason
@@ -80,9 +86,19 @@ public struct SDRToHDRStatus: Sendable, Equatable {
 /// pixel's peak, slope-continuous at the knee and monotone (Fritsch-Carlson, alpha = 1/delta, beta = 2).
 /// The shader runs the same curve with a per-pixel peak between `areaPeakNits` and `highlightPeakNits`.
 struct SDRToHDRCurve: Equatable, Sendable {
-    static let referenceWhiteNits = 203.0
-    static let minimumDisplayPeakNits = 400.0
+    /// BT.2408's diffuse white, the default.
+    static let defaultReferenceWhiteNits = 203.0
+    /// A display peak below twice SDR white gives the curve no room; it is raised to that.
+    static let minimumPeakOverWhite = 2.0
     static let maximumDisplayPeakNits = 4000.0
+    /// `.standard` stops at ten times SDR white, however bright the display: the display's own peak on
+    /// an EDR screen (SDR white at 100 nit), and about 1000 nit on a TV, which gets 1000 from tvOS anyway.
+    static let standardPeakOverWhite = 10.0
+    /// `.subtle` stops at three times SDR white.
+    static let subtlePeakOverWhite = 2.95
+
+    /// Where SDR white lands, in nit.
+    var referenceWhiteNits: Double
     /// HLG is mapped for its reference display (BT.2100: 1000 nit, system gamma 1.2).
     static let hlgReferencePeakNits = 1000.0
 
@@ -95,20 +111,22 @@ struct SDRToHDRCurve: Equatable, Sendable {
     /// Chroma added in fully expanded highlights (skin hues are left alone in the shader).
     var highlightSaturation: Double
 
-    init(strength: SDRToHDRStrength, displayPeakNits: Double, signal: SDRToHDRSignal) {
-        var peak = min(max(displayPeakNits.isFinite ? displayPeakNits : 1000, Self.minimumDisplayPeakNits),
+    init(strength: SDRToHDRStrength, displayPeakNits: Double, signal: SDRToHDRSignal,
+         referenceWhiteNits: Double = SDRToHDRCurve.defaultReferenceWhiteNits) {
+        let white = min(max(referenceWhiteNits.isFinite ? referenceWhiteNits : Self.defaultReferenceWhiteNits, 80), 300)
+        self.referenceWhiteNits = white
+        var peak = min(max(displayPeakNits.isFinite ? displayPeakNits : 1000, Self.minimumPeakOverWhite * white),
                        Self.maximumDisplayPeakNits)
         if signal == .hlg { peak = min(peak, Self.hlgReferencePeakNits) }
-        let white = Self.referenceWhiteNits
         switch strength {
         case .subtle:
             kneeRelative = 0.60
-            highlightPeakNits = min(600, peak)
+            highlightPeakNits = min(Self.subtlePeakOverWhite * white, peak)
             areaPeakNits = 1.5 * white
             highlightSaturation = 0.03
         case .standard:
             kneeRelative = 0.50
-            highlightPeakNits = min(1000, peak)
+            highlightPeakNits = min(Self.standardPeakOverWhite * white, peak)
             areaPeakNits = 2.0 * white
             highlightSaturation = 0.06
         case .strong:
@@ -122,11 +140,11 @@ struct SDRToHDRCurve: Equatable, Sendable {
 
     /// Output luminance in nit for relative linear SDR luminance `y` (1.0 = SDR white), to `peakNits`.
     func nits(relative y: Double, peakNits: Double) -> Double {
-        Self.expand(relative: y, knee: kneeRelative, peakNits: peakNits)
+        Self.expand(relative: y, knee: kneeRelative, peakNits: peakNits, white: referenceWhiteNits)
     }
 
-    static func expand(relative y: Double, knee: Double, peakNits: Double) -> Double {
-        let white = referenceWhiteNits
+    static func expand(relative y: Double, knee: Double, peakNits: Double,
+                       white: Double = defaultReferenceWhiteNits) -> Double {
         let y = min(max(y, 0), 1)
         guard y > knee, peakNits > white else { return y * white }
         let uk = pq(nits: knee * white), u1 = pq(nits: white), t1 = pq(nits: peakNits)
@@ -269,7 +287,8 @@ enum SDRToHDRRouteDecision: Equatable {
         guard !demuxedAudioLive else { return .notTaken(.demuxedAudioLive) }
         let plan = SDRToHDRPlan(
             width: width, height: height, signal: signal, strength: options.strength,
-            curve: SDRToHDRCurve(strength: options.strength, displayPeakNits: options.displayPeakNits, signal: signal))
+            curve: SDRToHDRCurve(strength: options.strength, displayPeakNits: options.displayPeakNits, signal: signal,
+                                 referenceWhiteNits: options.referenceWhiteNits))
         guard !stageFailedEarlier(plan) else { return .notTaken(.stageFailedEarlier) }
         return .taken(plan)
     }
