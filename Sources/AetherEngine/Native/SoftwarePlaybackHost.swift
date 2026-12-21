@@ -328,9 +328,15 @@ final class SoftwarePlaybackHost {
     /// point it uses for `AVPlayerLayer`.
     var displayLayer: AVSampleBufferDisplayLayer { renderer.displayLayer }
 
-    /// Whether load selected VideoToolbox rather than libavcodec / dav1d for video decoding.
-    /// Only meaningful after load has returned successfully.
-    var usesHardwareVideoDecoder: Bool { videoDecoder is HardwareVideoDecoder || decodesDualLayer }
+    /// Whether VideoToolbox decodes the video, through its own decoders or libavcodec's hwaccel, rather than
+    /// libavcodec / dav1d on the CPU. Only meaningful after load has returned successfully.
+    var usesHardwareVideoDecoder: Bool {
+        videoDecoder is HardwareVideoDecoder || decodesDualLayer
+            || (videoDecoder as? SoftwareVideoDecoder)?.decodesInVideoToolbox == true
+    }
+
+    /// Sodalite#276: the hwaccel's frames started or stopped coming from VideoToolbox, off-main.
+    nonisolated(unsafe) var onHardwareVideoDecodeChange: (@Sendable () -> Void)?
 
     /// AE#711 follow-up: the picture on screen now, read back from the renderer before a rebuild's
     /// `stop()` flushes it, so the engine can hold it over the new host's startup. Falls back to the
@@ -338,15 +344,64 @@ final class SoftwarePlaybackHost {
     func displayedFrame() -> CVPixelBuffer? {
         if #available(visionOS 1.1, *),
            let shown = renderer.displayLayer.sampleBufferRenderer.displayedPixelBuffer() {
+            _ = renderer.window(ofShown: shown)
             return shown
         }
         return renderer.lastEnqueuedFrame
+    }
+
+    /// AE#1318: the frame on screen for a screenshot, with the format description it was enqueued
+    /// with, which holds the colour attachments the readback dropped. nil while the renderer plays (its readback answers only at
+    /// rate 0), while an upscale stage runs (its frames are display-sized, not the source), and for
+    /// a windowed upscale frame, which shows only part of the picture. Unlike `displayedFrame()` it
+    /// never answers with the newest enqueued frame itself: that one may be ahead of the screen.
+    func capturableShownFrame() -> (frame: CVPixelBuffer, format: CMFormatDescription?)? {
+        guard upscalePlan == nil, #available(visionOS 1.1, *),
+              let shown = renderer.displayLayer.sampleBufferRenderer.displayedPixelBuffer() else { return nil }
+        if case .some(.some) = renderer.window(ofShown: shown) { return nil }
+        return (shown, renderer.formatDescription(ofShown: shown))
     }
 
     /// SW-PiP Phase C: engine-fed cue mirror + PiP gate for the renderer's frame compositor.
     func updateSubtitleCompositor(cues: [SubtitleCue], enabled: Bool, delaySeconds: Double) {
         renderer.subtitleCompositor.update(cues: cues, enabled: enabled, delaySeconds: delaySeconds)
     }
+
+    // MARK: - Upscale window (Sodalite#118 follow-up)
+
+    /// See `SampleBufferRenderer.setWindowTransitionObserver`.
+    func setUpscaleWindowObserver(_ observer: (@Sendable () -> Void)?) {
+        renderer.setWindowTransitionObserver(observer)
+    }
+
+    func takeUpscaleWindowTransition(through seconds: Double) -> CGRect?? {
+        renderer.takeWindowTransition(through: seconds)
+    }
+
+    func takeUpscaleWindowTransition(reachingShown shown: CVPixelBuffer) -> CGRect?? {
+        renderer.takeWindowTransition(reachingShown: shown)
+    }
+
+    var nextUpscaleWindowTransitionSeconds: Double? { renderer.nextWindowTransitionSeconds }
+
+    var nextUpscaleWindowTransitionWindow: CGRect?? { renderer.nextWindowTransitionWindow }
+
+    /// The window of the frame the layer shows right now (nil: a whole frame), or `.none` when the layer
+    /// cannot say (no readback on this system, nothing shown yet).
+    var displayedUpscaleWindow: CGRect?? {
+        guard let shown = shownFrameWithKnownWindow else { return .none }
+        return renderer.window(ofShown: shown)
+    }
+
+    /// The layer's readback of the frame it shows, when this renderer knows that frame's window.
+    var shownFrameWithKnownWindow: CVPixelBuffer? {
+        guard #available(visionOS 1.1, *),
+              let shown = renderer.displayLayer.sampleBufferRenderer.displayedPixelBuffer(),
+              case .some = renderer.window(ofShown: shown) else { return nil }
+        return shown
+    }
+
+    var rendererSourceClock: (seconds: Double, rate: Double)? { renderer.sourceClock }
 
     // MARK: - Internals
 
@@ -363,8 +418,12 @@ final class SoftwarePlaybackHost {
     /// The host's object-audio setting, set before `load`. Anything but `.off` lets Atmos tracks reach
     /// the renderer as Atmos instead of as the PCM decode of their core.
     var objectAudioRendering: ObjectAudioRendering = .off
-    /// `LoadOptions.audioBitstreamPassthrough`.
+    /// `LoadOptions.audioBitstreamPassthroughCodecs`.
     var bitstreamPassthrough: BitstreamPassthroughPolicy = .off
+    /// Told when the bursts fell back to the renderer (`AudioOutput.onBurstOutputFailed`).
+    var bitstreamOutputFailed: (@Sendable (BurstOutputFailure) -> Void)? {
+        didSet { audioOutput?.onBurstOutputFailed = bitstreamOutputFailed }
+    }
     /// From `LoadOptions.rendersDTSXObjectAudio`: false keeps DTS on the PCM decode (AE#1060).
     var rendersDTSXObjectAudio = true
 
@@ -1605,7 +1664,7 @@ final class SoftwarePlaybackHost {
         // by-type fallback (live-only) is what keeps SW-routed live TS from coming up silent.
         let bestAudioIdx = dem.audioStreamIndex
         let resolvedAudioIdx = Self.resolveAudioStreamIndex(
-            explicit: audioSourceStreamIndex,
+            explicit: audioSourceStreamIndex.flatMap { dem.isSelectableAudioStream($0) ? $0 : nil },
             bestStream: bestAudioIdx,
             firstByType: dem.firstAudioStreamIndexByType,
             isLive: isLive
@@ -1846,6 +1905,9 @@ final class SoftwarePlaybackHost {
         videoDecoder.onDecodedFormat = { [weak self] format in
             self?.onDecodedVideoFormat?(format)
         }
+        (videoDecoder as? SoftwareVideoDecoder)?.onVideoToolboxDecodeChange = { [weak self] _ in
+            self?.onHardwareVideoDecodeChange?()
+        }
         // Both VideoToolbox decoders, the dual-layer one included: its two sessions can be lost the same way.
         (videoDecoder as? any VideoSessionRebuilding)?.onSessionLost = { [weak self] in
             Task { @MainActor [weak self] in self?.handleVideoSessionLost() }
@@ -1932,6 +1994,7 @@ final class SoftwarePlaybackHost {
 
         // AudioOutput owns the AVSampleBufferRenderSynchronizer (master clock). Created unconditionally: video-only previously got no clock (frozen frame, currentTime=0). Layer attached in play() after the engine hangs it in the view hierarchy (attaching free-floating fails FigVideoQueueRemote -12080 on tvOS 26+).
         let audioOutput = AudioOutput()
+        audioOutput.onBurstOutputFailed = bitstreamOutputFailed
         self.audioOutput = audioOutput
         if case .bitstream = audioRoute { audioOutput.keepsBurstsAcrossPause = true }
         renderer.setTimeline(audioOutput.timeline)   // AE#395

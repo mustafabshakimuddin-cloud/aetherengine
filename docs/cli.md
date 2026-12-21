@@ -204,6 +204,11 @@ On a 30 fps H.264 + AAC fixture the source's own alignment is +21.8 ms. `--audio
 
 The default `.fastZap` first serve goes out once the window holds the full holdback (how far behind the live edge the first manifest starts) or two finalized segments, whichever comes first.
 
+**A source that opens with a backlog** (`live --preroll`, or a real IPTV channel through `play --live`). An initial `.fastZap` join with no start position and no `--live-cushion` first waits for the backlog to land ([api.md › A raw stream that opens with a backlog](api.md#a-raw-stream-that-opens-with-a-backlog)). Read:
+
+- the first-serve line (AE#374), which says how long it held (`held 0.295s for the connect backlog to land (read 0.9x)`), or that it did not wait, or stopped waiting, for a backlog landing too slowly to move the start, or that the source stopped during the hold,
+- the `live join: first playlist` line, which says whether AVPlayer places the item or the engine seeks to the playlist's head, decided from the first playlist the server delivered to the item. A host seek made before that playlist retires the mount seek instead: the host logs `mount seek retired`, and this line is not written.
+
 **`--startup-grace SECONDS`** sets `LoadOptions.liveStartupGraceSeconds`, an extra wait for a deeper first window. It ends early once the source reads at 1x and the open segment cannot reach its next keyframe inside it (AE#936). **`--single-segment-min SECONDS`** sets `LoadOptions.liveStartupSingleSegmentMinimumSeconds`.
 
 **Reading a start.** `live` prints every startup checkpoint and every `playbackPhase` change to the millisecond from load start (`STARTUP +0.193s routed`, `PHASE +0.221s playing`). The 1 Hz `JOIN` line is quantized to a second; use these to compare against a stopwatch.
@@ -373,6 +378,8 @@ open 'http://127.0.0.1:<port>/<token>/master.m3u8'   # macOS QuickTime
 | `--iframes` | Lists an I-frame rendition in the master (AE#682). | off |
 | `--stereo auto\|mono\|sbs\|ou` | `LoadOptions.stereoPresentation` for a 3D source. Any other value means `auto`. | what this system gets |
 | `--picture-area x,y,w,h` | `LoadOptions.declaredPictureArea`, normalized to the frame with the origin top-left. On SDR the init declares it as a centred `clap`. | no `clap` |
+| `--detect-picture-area` | Runs the `PictureAreaSurvey` a load runs for `LoadOptions.declaresDetectedPictureArea`, prints it, and serves with the area it would declare. `--picture-area` wins. | off |
+| `--picture-area-budget S` | The survey's budget in seconds (`pictureAreaDetectionBudgetSeconds`). | 3 |
 | `--no-dv`, `--force-dv`, `--dv-base-layer` | Dolby Vision route. See [Shared flags](#shared-flags). | off |
 | `--start-position S`, `--throttle-kbps N` | See [Shared flags](#shared-flags). | none, no cap |
 | `--atmos-bed <layout>`, `--bed-format apac\|lpcm\|auto`, `--audio-index <n>` | Object-audio bed and audio stream. See [Shared flags](#shared-flags). | off, `apac`, engine choice |
@@ -536,6 +543,7 @@ When `activeAudioDecoder` changes after load, a line `  audio pipeline now: <lab
 | `net` | Throughput. |
 | `rx` | What the playback consumer pulled over its own link. |
 | `origin` | What the session pulled from the SOURCE. |
+| `bytes` | `[<label>=<MB> ...]`: network MB each source reader pulled, by reader label (`pump`, `prefetch`, `subs`, `extract`, `iframe`, `attachments`, ...), for the whole process. With shared source bytes on, the MB the session source byte store served that reader follow a slash (`pump=40.2/12.0`). |
 | `ahead` | Fetched but not yet consumed. |
 | `cushion` | Decoded video past the clock (software path). |
 | `fwd` | Native forward buffer (native path). |
@@ -556,6 +564,7 @@ Other lines `play` prints:
 - **`PHASE <phase> t+Ns`** on every `playbackPhase` edge, stamped from the load call on the same clock as `FIRSTFRAME`. The 1 Hz tick only samples the phase. That is far too coarse to tell a start signal from the moment the rate rolls. A healthy native join is exactly two edges: `loading` at the load and `playing` at the roll (AE#440).
 - **`ESCALATION at <s> duringStartup=<bool> absorbed=<domain>/<code> <kind>`** whenever the AE#561 rebuild onto the software path is taken.
 - **`subtitle tracks`** at the end of the run: the settled list a host's picker would show, with `*` marking external ids.
+- **`bytes: <label>=<n> ... network=<n> store=<n>`** at the end of the run: the network bytes of every reader label, the store-served bytes per label (`<label>.store=<n>`) when any, and both totals. A second reader on the same source shows up here by name, which `origin` (the pump only) cannot show.
 
 ### Exit codes and verdicts
 
@@ -662,6 +671,7 @@ Other lines `play` prints:
 | `--dv-pin <spec>` | DEBUG: pulses a pinned frame's DV metadata. | off |
 | `--upscale` | `LoadOptions.upscalesLowResolutionVideo` (#846). | off |
 | `--line-art` | `LoadOptions.upscaleScaler = .lineArt` (AE#1039); implies `--upscale`. | off |
+| `--line-art-preset MODE[,SIZE]` | `LoadOptions.lineArt` (AE#1317): `restore`, `restoreSoft`, `denoise` or `upscaleOnly`, then `small`, `medium` or `large`; implies `--line-art`. | `restore,small` |
 | `--upscale-fullhd` | `LoadOptions.upscalesFullHDVideo`: Lanczos-3 for SDR 1080p sources. | off |
 | `--ewa-lanczos SPEC` | Sets `LoadOptions.ewaLanczos`, EWA Lanczos for every Lanczos plan whose ratio repeats: 1080p under `--upscale-fullhd`, and 720p under `--upscale` (AE#1229). `SPEC` is libplacebo's filter name (`ewa_lanczos`, `ewa_lanczossharp`, `ewa_lanczos4sharpest`), then optionally `,antiring=X` (0 to 1) and `,sigmoid`. | off |
 | `--tone-map <nits>` | `LoadOptions.videoProcessing` with this `targetPeakNits` (#957). | off |
@@ -685,6 +695,8 @@ Other lines `play` prints:
 | `--vod-starts-promptly` | `LoadOptions.vodStartsPromptly`. Logs `VOD prompt start: ending the stall-avoidance wait` each time it acts. | off |
 | `--tail-prefetch-kb N` | `LoadOptions.sourceTailPrefetchBytes`, in KiB. | engine default |
 | `--bound-resumed-head` | `LoadOptions.boundsResumedHeadFetch`. Pair with `--start-position`. | off |
+| `--shares-source-bytes` | `LoadOptions.sharesSourceBytes`: readers share the session's fetched bytes. Read `bytes=` on the tick, the `bytes:` summary line and `store=` on the memprobe. | off |
+| `--source-store-mb N` | `LoadOptions.sourceByteStoreMemoryBytes`, in MiB (4 to 4096). | platform budget |
 | `--max-concurrent-requests N` | `LoadOptions.maxConcurrentSourceRequests` (#377). See [Shared flags](#shared-flags). | engine default |
 
 **Corrections and reloads**
@@ -1096,7 +1108,9 @@ See [dolby-vision-fel.md](dolby-vision-fel.md).
 
 `--upscale` opts in to upscaling sub-1080p SDR video to the display (`LoadOptions.upscalesLowResolutionVideo`, #846). It logs one `[Upscale]` line, and an `UPSCALE` line once the first frame is upscaled.
 
-`--line-art` runs the line-art scaler instead (`LoadOptions.upscaleScaler = .lineArt`, AE#1039) and implies `--upscale`. It also takes 1080p and 10-bit SDR. The `UPSCALE` line then ends in `scaler=lineArt`, and the `[Upscale] timing` lines show the chain's GPU time under `metal`.
+`--line-art` runs the line-art scaler instead (`LoadOptions.upscaleScaler = .lineArt`, AE#1039) and implies `--upscale`. It also takes 1080p and 10-bit SDR. The `UPSCALE` line then ends in `scaler=lineArt lineArt=<mode>,<size>`, and the `[Upscale] timing` lines show the chain's GPU time under `metal`.
+
+`--line-art-preset MODE[,SIZE]` picks the Anime4K mode and network size (`LoadOptions.lineArt`, AE#1317) and implies `--line-art`. A rung that overruns steps down, which the `UPSCALE` line shows with the new rung and `degraded`.
 
 `--upscale-fullhd` opts in to Lanczos-3 for SDR 1080p sources (`LoadOptions.upscalesFullHDVideo`). It combines with `--upscale`; the source's size picks the scaler. The `UPSCALE` line then ends in `scaler=lanczos`.
 
@@ -1944,7 +1958,7 @@ The CONTENT decides (since AE#523 round 2). A freeze is absorbed for as long as 
 - Drop the rewind to 0 and the same 12 s freeze is absorbed too, since AE#520 round 2, because the edge viewer's own buffer is counted: 8.0 s listed plus 3.9 s in hand against a 6.0 s reserve. The listed half alone would close the window 1.84 s before the source delivered again.
 - A 30 s freeze at the same depth still closes, at 16.07 s of silence with 6.0 s of depth left and nothing still to fetch. (The gate before AE#523 round 2 could not close that case at all.)
 
-**`--live-only`** loads with no DVR window: the shape of a client that keeps its rewind outside the engine (where AE#446 round 4 came from). The freeze leg then measures the only timeshift such a session can have, the backlog an outage puts between the closed window's end and the source's return. The sliding 60 s live-only retention makes the fresh item's own axis observable.
+**`--live-only`** models a client that keeps its rewind outside the engine (AE#446 round 4). The freeze leg loads without a DVR window and sets `rejoinsLiveEdgeAfterStall = false` so the verdict can check that the replacement item preserves the viewer's place across an outage. The sliding 60 s live-only retention makes the fresh item's own axis observable.
 
 **The verdict counts SEGMENTS, not seconds.** A forward step in seconds cannot tell a lost position from a source discontinuity the session correctly folded.
 
@@ -2483,7 +2497,12 @@ swift run -c release aetherctl bench --baseline /tmp/base.json
 | `upscale: 720p to 2160p, Lanczos, wall time` | The separable Lanczos-3 on the 720p frame. |
 | `upscale: 720p to 2160p, EWA Lanczos, wall time` | The same with `ewaLanczos`, on the kernel generated for 3x. |
 | `upscale: 1080p to 2160p, line art, wall time` | `upscaleScaler = .lineArt` on a 1920x1080 frame, upscale network only (its lower rung). |
-| `upscale: 1080p to 2160p, line art with restore, wall time` | The same with the restore pass and the highlight clamp, the stage's top rung. |
+| `upscale: 1080p to 2160p, line art with restore, wall time` | The same with the restore pass and the highlight clamp, the default rung (mode A, small). |
+| `upscale: 1080p to 2160p, line art M, wall time` | The bare upscale network in the medium size (`LoadOptions.lineArt`, AE#1317). |
+| `upscale: 1080p to 2160p, line art M with restore, wall time` | Mode A in the medium size. |
+| `upscale: 1080p to 2160p, line art L, wall time` | The bare upscale network in the large size. |
+| `upscale: 1080p to 2160p, line art L with restore, wall time` | Mode A in the large size, the heaviest rung. |
+| `upscale: 720p to 2160p, line art L with restore, wall time` | Mode A large on a 1280x720 frame: 2x to 2560x1440, then bilinear. |
 | `upscale: 1080p to 2160p, Lanczos, wall time` | `upscalesFullHDVideo` (`.lanczos`) on a 1920x1080 frame. |
 | `upscale: 1080p to 2160p, EWA Lanczos, wall time` | The same with `ewaLanczos` (libplacebo's `ewa_lanczos`), on the kernel generated for 2x. |
 | `upscale: 1916x1036 to 2160p, EWA Lanczos, wall time` | A cropped rip a few samples off 2x, on the 2x kernel, centered in 3840x2076 with a border. |

@@ -102,8 +102,9 @@ extension AetherEngine {
             // The proposal's handling against the loaded source's base layer: a correction that turns
             // the base layer on and moves to software in one step is honoured, one that keeps the
             // Dolby Vision on a Profile 5 record is refused as before.
-            presentsDolbyVisionBaseLayer: proposed.dolbyVisionHandling.resolved(
-                forDolbyVisionProfile: routedDVProfile) == .baseLayerOnly
+            presentsDolbyVisionBaseLayer: DolbyVisionRecordAudit.sessionHandling(
+                option: proposed.dolbyVisionHandling, routedProfile: routedDVProfile,
+                rpuMissing: sourceDolbyVisionRPUMissing) == .baseLayerOnly
                 && sourceDolbyVisionBaseLayerPresentable,
             isLive: loadedOptions.isLive,
             hasCompanionAudioReader: (customReader as? LiveIngestSourceInfo)?.companionAudioReader != nil
@@ -124,7 +125,8 @@ extension AetherEngine {
             isCustomSource: isCustomSource,
             current: loadedOptions,
             proposed: proposed,
-            dvProfile: routedDVProfile
+            dvProfile: routedDVProfile,
+            rpuMissing: sourceDolbyVisionRPUMissing
         ) {
             EngineLog.emit(
                 "[AetherEngine] DV P7 dual-layer: preferDualLayerDolbyVision / dualLayerRoute / dolbyVisionHandling correction refused, "
@@ -140,7 +142,7 @@ extension AetherEngine {
             isCustomSource: isCustomSource, current: loadedOptions, proposed: proposed
         ) {
             EngineLog.emit(
-                "[AetherEngine] upscalesLowResolutionVideo / upscaleScaler / upscalesFullHDVideo / ewaLanczos correction refused, \(refusal.rawValue): a custom "
+                "[AetherEngine] upscalesLowResolutionVideo / upscaleScaler / lineArt / upscalesFullHDVideo / ewaLanczos correction refused, \(refusal.rawValue): a custom "
                 + "source keeps the route it was loaded with; load() it again with the new option",
                 category: .engine
             )
@@ -263,7 +265,8 @@ extension AetherEngine {
         // on an 8.1) would rebuild into the route the session is on. Install it and keep the session.
         if !resumesTornDownSession, sessionOwned.isEmpty, loadDecided.isEmpty,
            SessionOptionCorrection.handlingChangeKeepsRoute(
-               applied: applied, current: loadedOptions, proposed: proposed, routedProfile: routedDVProfile) {
+               applied: applied, current: loadedOptions, proposed: proposed, routedProfile: routedDVProfile,
+               rpuMissing: sourceDolbyVisionRPUMissing) {
             setLoadedDolbyVisionHandling(proposed.dolbyVisionHandling)
             EngineLog.emit(
                 "[AetherEngine] #460: correction complete without a rebuild, dolbyVisionHandling="
@@ -364,7 +367,7 @@ public enum SessionReloadRefusal: String, Sendable, Equatable, CustomStringConve
     /// new option. URL sources are not affected: their correction re-runs `load()`.
     case dualLayerRouteNeedsFreshLoad
     /// #846: a correction that turns `upscalesLowResolutionVideo` or `upscalesFullHDVideo` on, or changes
-    /// `upscaleScaler` while the former is on (AE#1039), or `ewaLanczos` while a Lanczos plan can run, for a session that plays from a custom `IOReader` source. The route is decided by
+    /// `upscaleScaler` while the former is on (AE#1039), or `lineArt` while the line-art scaler is chosen (AE#1317), or `ewaLanczos` while a Lanczos plan can run, for a session that plays from a custom `IOReader` source. The route is decided by
     /// `load()`, which a custom source's in-place rebuild does not re-run, so the change could not take
     /// effect. Call `load()` again with the new option. Turning it off is honoured in place, and URL
     /// sources are not affected: their correction re-runs `load()`.
@@ -422,6 +425,8 @@ enum SessionOptionCorrection {
         "nativeRemoteHLS",
         "sequentialOrigin",
         "heldSourceConnection",
+        "sharesSourceBytes",
+        "sourceByteStoreMemoryBytes",
         "sharedOutputRole",
         "timelineOrigin",
         "decryption",
@@ -476,6 +481,11 @@ enum SessionOptionCorrection {
         // accepted and then not happen until something else reopened the source.
         if proposed.heldSourceConnection != current.heldSourceConnection {
             refused.append("heldSourceConnection")
+        }
+        // The byte store is created at load with its budget and kept for the session.
+        if proposed.sharesSourceBytes != current.sharesSourceBytes { refused.append("sharesSourceBytes") }
+        if proposed.sourceByteStoreMemoryBytes != current.sourceByteStoreMemoryBytes {
+            refused.append("sourceByteStoreMemoryBytes")
         }
         // The role decides which process-wide outputs the session claimed at load (panel, Now
         // Playing); a rebuild cannot hand them over or give them back.
@@ -541,12 +551,17 @@ enum SessionOptionCorrection {
     /// AE#1157: true when a correction changes nothing but `dolbyVisionHandling`, and both values resolve
     /// to the same handling for the profile the session routes as. The rebuild would land on the route
     /// the session already plays, so the correction is installed without one.
+    /// A source whose stream carries no RPU plays its base layer under every handling (AE#1310), so
+    /// no handling change moves its route.
     static func handlingChangeKeepsRoute(
-        applied: [String], current: LoadOptions, proposed: LoadOptions, routedProfile: Int?
+        applied: [String], current: LoadOptions, proposed: LoadOptions, routedProfile: Int?,
+        rpuMissing: Bool = false
     ) -> Bool {
         applied == ["dolbyVisionHandling"]
-            && current.dolbyVisionHandling.resolved(forDolbyVisionProfile: routedProfile)
-                == proposed.dolbyVisionHandling.resolved(forDolbyVisionProfile: routedProfile)
+            && DolbyVisionRecordAudit.sessionHandling(
+                option: current.dolbyVisionHandling, routedProfile: routedProfile, rpuMissing: rpuMissing)
+                == DolbyVisionRecordAudit.sessionHandling(
+                    option: proposed.dolbyVisionHandling, routedProfile: routedProfile, rpuMissing: rpuMissing)
     }
 
     /// Why a `preferDualLayerDolbyVision` or `dolbyVisionHandling` correction cannot be honoured, or nil
@@ -566,24 +581,29 @@ enum SessionOptionCorrection {
         isCustomSource: Bool,
         current: LoadOptions,
         proposed: LoadOptions,
-        dvProfile: Int?
+        dvProfile: Int?,
+        rpuMissing: Bool = false
     ) -> SessionReloadRefusal? {
         guard DualLayerRouteDecision.isBuiltIn, isCustomSource, dvProfile == 7 else { return nil }
         let preferenceChanged = proposed.preferDualLayerDolbyVision != current.preferDualLayerDolbyVision
         // AE#1157: compared as this Profile 7 source resolves them, so `.baseLayerOnly` and
         // `.baseLayerOnlyForProfile7` are the same route here.
-        let handlingMovesRoute = proposed.dolbyVisionHandling.resolved(forDolbyVisionProfile: 7)
-            != current.dolbyVisionHandling.resolved(forDolbyVisionProfile: 7)
+        // AE#1310: a stream without an RPU plays its base layer under every handling.
+        let handlingMovesRoute = DolbyVisionRecordAudit.sessionHandling(
+            option: proposed.dolbyVisionHandling, routedProfile: 7, rpuMissing: rpuMissing)
+            != DolbyVisionRecordAudit.sessionHandling(
+                option: current.dolbyVisionHandling, routedProfile: 7, rpuMissing: rpuMissing)
             && proposed.preferDualLayerDolbyVision
         let routeMoves = proposed.dualLayerRoute != current.dualLayerRoute && proposed.preferDualLayerDolbyVision
         guard preferenceChanged || handlingMovesRoute || routeMoves else { return nil }
         return .dualLayerRouteNeedsFreshLoad
     }
 
-    /// Why a correction of `upscalesLowResolutionVideo`, `upscaleScaler`, `upscalesFullHDVideo` or
-    /// `ewaLanczos` cannot be honored, or nil when it can (#846, AE#1039). A custom source's rebuild keeps
-    /// the session's route and plan, so turning either option ON, switching the scaler while the
-    /// low-resolution one stays on, or changing `ewaLanczos` while a Lanczos plan can run, is refused there;
+    /// Why a correction of `upscalesLowResolutionVideo`, `upscaleScaler`, `lineArt`, `upscalesFullHDVideo` or
+    /// `ewaLanczos` cannot be honored, or nil when it can (#846, AE#1039, AE#1317). A custom source's rebuild
+    /// keeps the session's route and plan, so turning either option ON, switching the scaler while the
+    /// low-resolution one stays on, changing `lineArt` while line art runs, or changing `ewaLanczos` while a
+    /// Lanczos plan can run, is refused there;
     /// turning one off is honored, because the next host simply gets no plan.
     static func upscaleRouteRefusal(
         isCustomSource: Bool, current: LoadOptions, proposed: LoadOptions
@@ -597,7 +617,10 @@ enum SessionOptionCorrection {
         let runsLanczos = proposed.upscalesFullHDVideo
             || (proposed.upscalesLowResolutionVideo && proposed.upscaleScaler != .lineArt)
         let switchesEWA = runsLanczos && current.ewaLanczos != proposed.ewaLanczos
-        guard turnsOn || switchesScaler || switchesEWA else { return nil }
+        // The plan carries the line-art rung too (AE#1317).
+        let switchesLineArt = proposed.upscalesLowResolutionVideo && proposed.upscaleScaler == .lineArt
+            && current.lineArt != proposed.lineArt
+        guard turnsOn || switchesScaler || switchesEWA || switchesLineArt else { return nil }
         return .upscaleRouteNeedsFreshLoad
     }
 
@@ -668,16 +691,18 @@ enum SessionOptionCorrection {
     static let knownFields: [String] = [
         "sourceDiagnosticsContext",
         "omitCriteriaColorExtensions", "suppressDisplayCriteria", "displayCriteriaOwner", "httpHeaders", "decryption", "nativeVideoFrameDiagnostics", "nativeVideoFrameRecovery", "hostRetriesExhaustedLiveReplay",
-        "keepDvh1TagWithoutDV", "forceDolbyVisionOnNonDVDisplay", "preferHDR10PlusOverForcedDolbyVision", "dolbyVisionHandling", "hdr10PlusHandling", "untaggedVideoColor", "preferDualLayerDolbyVision", "dualLayerRoute", "foldsDolbyVisionFEL", "upscalesLowResolutionVideo", "upscaleScaler", "upscalesFullHDVideo", "ewaLanczos", "videoProcessing", "sdrToHDR", "matchContentEnabled",
+        "keepDvh1TagWithoutDV", "forceDolbyVisionOnNonDVDisplay", "preferHDR10PlusOverForcedDolbyVision", "dolbyVisionHandling", "hdr10PlusHandling", "untaggedVideoColor", "preferDualLayerDolbyVision", "dualLayerRoute", "foldsDolbyVisionFEL", "upscalesLowResolutionVideo", "upscaleScaler", "lineArt", "upscalesFullHDVideo", "ewaLanczos", "videoProcessing", "sdrToHDR", "matchContentEnabled",
         "panelIsInHDRMode", "attemptsHDRMasterOnUnprovenPanel", "panelPresentsDolbyVision",
-        "audioBridgeMode", "objectAudioRendering", "rendersDTSXObjectAudio", "audioBitstreamPassthrough",
-        "audioBitstreamPassthroughLossless", "stereoPresentation", "declaredPictureArea", "isLive", "audioOnly",
+        "audioBridgeMode", "objectAudioRendering", "rendersDTSXObjectAudio", "audioBitstreamPassthroughCodecs", "audioBitstreamDTSHDHighBitRate", "legacyBitstreamLossless",
+        "stereoPresentation", "declaredPictureArea", "declaresDetectedPictureArea",
+        "pictureAreaDetectionBudgetSeconds", "isLive", "audioOnly",
         "dvrWindowSeconds",
         "softwareDVRRetention", "liveDVRByteBudget",
-        "liveBlockingReload", "liveJoinProfile", "sourceOpenPolicy", "detourBlockBudgetSeconds", "sourceTailPrefetchBytes", "boundsResumedHeadFetch", "liveStartupGraceSeconds", "liveStartupSingleSegmentMinimumSeconds", "liveEdgeCushionSeconds", "recordingLookbackSeconds", "liveJoinStartsImmediately", "liveRebufferResumeSeconds", "liveJoinsAtPlaylistStart",
+        "liveBlockingReload", "liveJoinProfile", "sourceOpenPolicy", "detourBlockBudgetSeconds", "sourceTailPrefetchBytes", "boundsResumedHeadFetch", "liveStartupGraceSeconds", "liveStartupSingleSegmentMinimumSeconds", "liveEdgeCushionSeconds", "recordingLookbackSeconds", "liveJoinStartsImmediately", "liveRebufferResumeSeconds", "rejoinsLiveEdgeAfterStall", "liveJoinsAtPlaylistStart",
         "clampsLiveResumeToWindow", "nativeRemoteHLS", "nativeRemoteHLSIngestFallback", "nativeRemoteHLSReadinessBudgetSeconds", "timelineOrigin",
         "preserveASSMarkup", "prepareNativeSubtitles", "recognizesBitmapSubtitleText", "eagerNativeSubtitleReaders", "nativeAudioTrackMenu", "serveIFramePlaylist", "generatesBackgroundScrubPreviews", "confirmAtmos",
         "nativeSubtitlePreferredLanguages", "sequentialOrigin", "maxConcurrentSourceRequests", "heldSourceConnection",
+        "sharesSourceBytes", "sourceByteStoreMemoryBytes",
         "declaredDurationSeconds", "probesize", "maxAnalyzeDuration", "skipsContainerAttachments", "readsContainerAttachmentsAtOpen", "readsContainerAttachmentsAtFirstFrame", "preferredAudioLanguages",
         "preferredSubtitleLanguages", "externalSubtitles", "initialSubtitleTrackID", "forwardBufferSegments", "vodSegmentDuration", "vodStartsPromptly", "sessionCacheByteBudget", "sessionCacheHardLimitBytes", "sessionCacheFreeReserveBytes", "softwarePacketCacheStorage", "retainsSessionCacheAfterStop", "progressiveSegmentDelivery", "autoplay",
         "audioDelaySeconds", "audioShaping", "normalizationGainDB", "teletextPage", "deinterlaceMode", "deinterlaceFieldRate", "deinterlaceDecomb", "inverseTelecine", "softwarePathHardwareDecode", "preferredDecodePath", "transcodesVideoForAirPlayReceiver",

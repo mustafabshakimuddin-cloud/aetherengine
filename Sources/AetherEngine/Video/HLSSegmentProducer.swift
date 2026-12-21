@@ -239,6 +239,9 @@ final class HLSSegmentProducer: @unchecked Sendable {
 
     /// Fires synchronously on the pump thread per finalized live segment (index, duration, startSeconds, discontinuous).
     var onLiveSegmentFinalized: (@Sendable (Int, Double, Double, Bool) -> Void)?
+    /// `liveSourceStarvationTimeoutSeconds` for this producer. Only a test changes it, through
+    /// `HLSVideoEngine.liveStallClocksLiftedForTesting`; set before the pump starts.
+    var sourceStarvationTimeoutSeconds = HLSSegmentProducer.liveSourceStarvationTimeoutSeconds
     /// AE#684: the sound a finalized live segment carries (index, first and last audio packet on the
     /// output axis, seconds). Fired just before `onLiveSegmentFinalized` for the same index.
     var onLiveSegmentSound: (@Sendable (Int, Double, Double) -> Void)?
@@ -853,13 +856,14 @@ final class HLSSegmentProducer: @unchecked Sendable {
         videoPtsAdvanceSeconds: Double,
         consecutiveHolds: Int,
         servingOutageRunway: Bool = false,
-        hasEverProduced: Bool = true
+        hasEverProduced: Bool = true,
+        starvationTimeoutSeconds: TimeInterval = liveSourceStarvationTimeoutSeconds
     ) -> NoCutStallAction {
         let isWedge = hasEverProduced && readRate >= liveWedgeProgressRateThreshold
         guard hasEverProduced else {
-            return stalledFor > liveSourceStarvationTimeoutSeconds ? .exitForRetune : .keepReading
+            return stalledFor > starvationTimeoutSeconds ? .exitForRetune : .keepReading
         }
-        let timeout = isWedge ? liveSegmentStallTimeoutSeconds : liveSourceStarvationTimeoutSeconds
+        let timeout = isWedge ? liveSegmentStallTimeoutSeconds : starvationTimeoutSeconds
         guard stalledFor > timeout else { return .keepReading }
         if isWedge,
            videoPtsAdvanceSeconds >= liveSlowDeliveryPtsAdvanceSeconds,
@@ -1381,6 +1385,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
         freeUnreplayedPregateAudio()
         audioCadence = nil
         audioCadenceChecked = false
+        audioCadenceSilenceEncodable = nil
         pregateAudioReplaySorted = false
         pregateAudioOverflowLogged = false
         pregateVideoDropCount = 0
@@ -3818,7 +3823,8 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// Arm the watchdog and the timer that reads it. Live only: a sequential source finalizes on
     /// its own plan and has no live edge to fall behind.
     private func startNoCutWatchdog() {
-        let watchdog = NoCutStallWatchdog(videoTimeBaseSeconds: sourceVideoTbSeconds)
+        let watchdog = NoCutStallWatchdog(videoTimeBaseSeconds: sourceVideoTbSeconds,
+                                          starvationTimeoutSeconds: sourceStarvationTimeoutSeconds)
         // AE#446 round 8: the window used to begin at the first cut, which is stamped when the video
         // gate opens. A source that stops before it delivers one video packet therefore had no
         // deadline at all: nothing to time out, nothing logged, the host never told. Arm the window
@@ -5621,6 +5627,21 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// state when the gate re-aims, and with the producer on a restart.
     private var audioCadence: AudioCadenceLedger?
     private var audioCadenceChecked = false
+    private var audioCadenceSilenceEncodable: Bool?
+
+    /// Whether this track's silence encodes at all, asked once with zero frames. A shortened frame
+    /// whose fill then fails would start the next fragment early by the step.
+    private func audioCadenceSilenceEncodes(_ audio: AudioConfig) -> Bool {
+        if let known = audioCadenceSilenceEncodable { return known }
+        let outcome = AudioTailPadding.streamSilence(codecpar: audio.codecpar, startTicks: 0, endTicks: 0,
+                                                     timeBase: AVRational(num: 1, den: 1), frames: 0,
+                                                     write: { silent in
+            var pkt: UnsafeMutablePointer<AVPacket>? = silent
+            trackedPacketFree(&pkt)
+        })
+        if case .streamed = outcome { audioCadenceSilenceEncodable = true } else { audioCadenceSilenceEncodable = false }
+        return audioCadenceSilenceEncodable!
+    }
     private var audioCadenceFills = 0
     private var audioCadenceFrames = 0
 
@@ -6029,6 +6050,12 @@ final class HLSSegmentProducer: @unchecked Sendable {
             // The hole fill already wrote silence up to this packet; a remainder waits for the next one.
             if holeFrames == 0 { fillAudioCadence(before: packet, audio: audio, muxer: muxer) }
             settleAudioHoles(muxer: muxer)
+            if let nextDts, nextDts != Int64.min, dts != Int64.min,
+               let start = audioCadence?.fillStart(
+                   afterWriting: dts, before: av_rescale_q(nextDts, audio.inputTimeBase, muxer.muxerAudioTimeBase)),
+               start > dts, packet.pointee.duration > start - dts, audioCadenceSilenceEncodes(audio) {
+                packet.pointee.duration = start - dts
+            }
         }
         let prime = copyAudioPrimeCandidate(packet)
         let corrupt = (packet.pointee.flags & AV_PKT_FLAG_CORRUPT) != 0
