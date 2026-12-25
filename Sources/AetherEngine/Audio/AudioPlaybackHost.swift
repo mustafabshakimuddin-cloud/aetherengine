@@ -239,6 +239,9 @@ final class AudioPlaybackHost {
             normalizationGainDB: normalizationGainDB, timeline: nil, ptsShift: .zero, token: nil))
         self.audioOutput = AudioOutput()
         self.audioOutput?.onBurstOutputFailed = bitstreamOutputFailed
+        #if os(iOS) || os(tvOS)
+        self.audioOutput?.setNamesBurstMediaClock(bitstreamPassthrough.namesMediaClock)
+        #endif
         if case .bitstream = made.route { self.audioOutput?.keepsBurstsAcrossPause = true }
         self.audioOutput?.volume = volume
 
@@ -511,6 +514,8 @@ final class AudioPlaybackHost {
     var rendersDTSXObjectAudio = true
     /// The route the session's track took, `.pcm` until a load picked one.
     private(set) var audioRoute: SoftwareAtmosRoute = .pcm
+    /// `AudioOutput.burstOutputRuns`.
+    var burstOutputRuns: Bool { audioOutput?.burstOutputRuns ?? false }
     /// The route needs `AtmosOutputActivator` on tvOS (`SoftwareAtmosRoute.takesAtmosOutputActivator`).
     private(set) var audioRouteTakesAtmosActivator = false
     /// `LiveTelemetry.objectAudio` for a rendered bed, nil on every other route.

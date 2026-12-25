@@ -43,6 +43,7 @@ extension AetherEngine {
             .withDetourBlockCap(options.detourBlockBudgetSeconds)
             .withTailPrefetchBytes(options.sourceTailPrefetchBytes)
             .withResumedHeadBound(options.boundsResumedHeadFetch, resumingAt: startPosition, isLive: options.isLive)
+            .withStartPosition(options.isLive ? nil : startPosition)
             .withUntaggedVideoColor(options.untaggedVideoColor)
             .withDecryption(options.decryption)
             .withDiagnosticContext(options.sourceDiagnosticsContext)
@@ -2274,10 +2275,13 @@ extension AetherEngine {
         // seek to its head (see `LiveReloadPolicy.skipInitialSeek`).
         var defersLiveMountSeek = false
         if isLive, let provider = nativeVideoSession?.provider {
-            if LiveReloadPolicy.holdsFirstServeForConnectBacklog(
-                isLive: isLive, isRejoin: liveRejoin, startPosition: startPosition) {
+            let initialJoin = LiveReloadPolicy.holdsFirstServeForConnectBacklog(
+                isLive: isLive, isRejoin: liveRejoin, startPosition: startPosition)
+            if initialJoin {
                 defersLiveMountSeek = provider.armConnectBacklogHold()
             }
+            provider.armBurstJoin(origin: LiveSourceCadenceMemory.originKey(for: url),
+                                  probes: initialJoin && liveBurstJoinsForTesting)
             await Self.awaitFirstLiveWindow(provider)
             try checkLoadCurrent(generation)
             if defersLiveMountSeek {
@@ -2403,8 +2407,13 @@ extension AetherEngine {
                       fallback.codec != codec else { break }
                 EngineLog.emit("[Passthrough] \(codec) goes as \(fallback.codec): the session did not take "
                                + "\(transport)", category: .engine)
-                // Mid-session the host still holds the old producer; reconcile rebuilds it.
-                if state != .loading, sessionSendsBitstream { bitstreamTransportChangedUnderHost = true }
+                // A host that is already built holds the old producer; reconcile rebuilds it, at the end of
+                // the load when one is running (a software load builds its host first, AE#1099). A HW-Q995GF
+                // got eight-channel bursts on a stereo output that way, and the source decoded.
+                if sessionSendsBitstream {
+                    bitstreamTransportChangedUnderHost = true
+                    bitstreamStepDownRefusals = Set(bitstreamCheckedTransports.filter { !$0.value }.keys)
+                }
                 (codec, sourceRate) = fallback
                 transport = codec.transport(sourceSampleRate: sourceRate)
                 ready = await prepareBitstreamTransport(transport, generation: generation)
@@ -2420,7 +2429,17 @@ extension AetherEngine {
             // The session runs at another rate or channel count than the bursts need, and the renderer
             // would resample them into noise. The track decodes; the activation below is the decoded one.
             bitstreamCheckedTransports[transport] = false
+            // A host that is already built still sends: the rebuild that stops it has to know the refusal, or
+            // its load is granted eight channels again, builds the same producer and never settles.
+            if sessionSendsBitstream {
+                bitstreamStepDownRefusals = Set(bitstreamCheckedTransports.filter { !$0.value }.keys)
+            }
             EngineLog.emit("[Passthrough] \(codec) decodes: the session did not take \(transport)", category: .engine)
+        }
+        // Also for a title that never sent bursts: one loaded over a bitstream title gets no teardown, and
+        // would decode into the rate that title or its Atmos clip left. Not under another engine that may
+        // still send bursts at it; the last one to leave hands it back.
+        if !SharedOutputCoordinator.shared.othersHoldChannelPreference(besides: ObjectIdentifier(self)) {
             await performRendererAudioSessionActivation { BitstreamOutput.restoreSampleRate() }
         }
         let sourceChannels = ownSourceChannels(audioSourceStreamIndex: audioSourceStreamIndex)
@@ -2435,8 +2454,12 @@ extension AetherEngine {
 
     private func prepareBitstreamTransport(_ transport: BitstreamTransport, generation: UInt64) async -> Bool {
         bitstreamPrepareInFlight = true
+        bitstreamPrepareGeneration = generation
         if transport.channels > 2 { bitstreamWideTransportTouchedAt = Date() }
-        let ready = await BitstreamOutput.prepare(transport) { [weak self] in self?.loadGeneration == generation }
+        let ready = await BitstreamOutput.prepare(
+            transport, namesMediaClock: BitstreamPassthroughPolicy.mediaClockRequested(by: loadedOptions),
+            load: BitstreamLoadID(engine: bitstreamEngineID, generation: generation)
+        ) { [weak self] in self?.loadGeneration == generation }
         bitstreamPrepareInFlight = false
         if transport.channels > 2 { bitstreamWideTransportTouchedAt = Date() }
         return ready
@@ -2450,8 +2473,12 @@ extension AetherEngine {
         guard loadedOptions.sendsAnyBitstream, !loadedOptions.isLive, !loadedOptions.audioShaping.isActive,
               (desiredRate ?? 1) == 1, bitstreamPolicyRouteIsHDMI, !bitstreamOutputGaveUp,
               !(bitstreamContinuousAudio ?? BitstreamOutput.reportsMoreThanEightChannels) else { return .off }
+        let namesMediaClock = BitstreamPassthroughPolicy.mediaClockRequested(by: loadedOptions)
         return BitstreamPassthroughPolicy(codecs: loadedOptions.audioBitstreamPassthroughCodecs,
                                           dtsHDOverHighBitRate: BitstreamPassthroughPolicy.dtsHDOverHighBitRateRequested(by: loadedOptions),
+                                          decodesDTSX: loadedOptions.audioBitstreamDecodesDTSX,
+                                          namesMediaClock: namesMediaClock,
+                                          allowsEightChannels: namesMediaClock,
                                           checkedTransports: bitstreamCheckedTransports)
     }
 
@@ -2462,9 +2489,25 @@ extension AetherEngine {
         return BitstreamOutput.routeIsHDMI
     }
 
+    /// The two questions `bitstreamPolicy` needs answered before a load reads it for `apar`.
+    func askBitstreamRoute(for apar: UnsafeMutablePointer<AVCodecParameters>) async {
+        let rate = Int(apar.pointee.sample_rate)
+        await resolveBitstreamContinuousAudio()
+        await checkBitstreamTransport(
+            for: bitstreamPolicy.candidate(for: apar.pointee.codec_id, profile: apar.pointee.profile, sampleRate: rate),
+            sourceSampleRate: rate)
+    }
+
     /// Rules on Continuous Audio Connection for this load (`BitstreamOutput.continuousAudioIsOn`), before
     /// anything reads the policy. Not during the MAT detour, whose own link reads like the setting.
     func resolveBitstreamContinuousAudio() async {
+        // A title stopped during its Atmos clip leaves the output in MAT and its prepare unwinding. Without
+        // the wait this load would skip the question below, read the 32 channels as the setting and decode.
+        let deadline = Date().addingTimeInterval(3)
+        while loadedOptions.sendsAnyBitstream, bitstreamPrepareInFlight,
+              bitstreamPrepareGeneration != loadGeneration, Date() < deadline {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
         guard loadedOptions.sendsAnyBitstream, !loadedOptions.isLive, !bitstreamPrepareInFlight,
               !bitstreamContinuousAudioCheckRunning, BitstreamOutput.routeIsHDMI else { return }
         bitstreamContinuousAudioCheckRunning = true
@@ -2487,6 +2530,12 @@ extension AetherEngine {
         guard let codec else { return }
         let transport = codec.transport(sourceSampleRate: sourceSampleRate)
         guard transport.channels > 2, bitstreamCheckedTransports[transport] == nil else { return }
+        guard BitstreamPassthroughPolicy.mediaClockRequested(by: loadedOptions) else {
+            bitstreamCheckedTransports[transport] = false
+            EngineLog.emit("[Passthrough] \(codec) gets no eight channels: they need the media clock "
+                           + "(BitstreamMediaClock trait and audioBitstreamMediaClock)", category: .engine)
+            return
+        }
         if BitstreamOutput.wideTransportsBarred {
             bitstreamCheckedTransports[transport] = false
             EngineLog.emit("[Passthrough] \(codec) gets no eight channels: they are barred since the audio "
@@ -2709,6 +2758,8 @@ extension AetherEngine {
         if isLive {
             host.liveEdgeCushionSeconds = loadedOptions.liveEdgeCushionSeconds
             host.recordingLookbackSeconds = loadedOptions.recordingLookbackSeconds
+            host.liveCadenceOrigin = LiveSourceCadenceMemory.originKey(for: url)
+            host.handlesBursts = liveBurstJoinsForTesting
         }
         // AE#813: a live ingest delivers whole segments, and the host's holdback follows their length.
         if isLive, let ingest = customReader as? LiveIngestSourceInfo {
@@ -2797,6 +2848,10 @@ extension AetherEngine {
         // SW-PiP: publish the bridge once the session owns its layer (the layer object is stable for
         // the session; the host attaches it to the view and, on PiP start, to the system window).
         softwarePiPSource = SoftwarePiPSource(layer: host.displayLayer, isLive: isLive, engine: self)
+        #if os(macOS)
+        // The window may have been open since a native session. A PiP session starts this itself.
+        if pictureInPictureSession == nil, pictureInPictureActive { updatePictureInPictureTracking() }
+        #endif
         // SW-PiP Phase C: mirror the published cues (primary + secondary) into the renderer's frame
         // compositor; the PiP flag gates actual drawing (fullscreen stays host-overlay-only).
         Publishers.CombineLatest($subtitleCues, $secondarySubtitleCues)
@@ -2962,6 +3017,7 @@ extension AetherEngine {
         // A rebuild keeps the session's HDR10+ evidence; a fresh load has none yet and takes it later.
         let hostFormat = Self.softwareRouteDisplayFormat(
             host.presentedVideoFormat,
+            baseTransfer: sessionVideoBaseTransfer,
             displayCapabilities: (sessionObservedDisplayCaps ?? Self.displayCapabilities)
                 .assertingDolbyVision(loadedOptions.panelPresentsDolbyVision),
             perModeCapabilitiesObservable: Self.perModeDisplayCapabilitiesObservable)
@@ -2970,6 +3026,7 @@ extension AetherEngine {
         softwareHostLoadedForTesting?(host)
         #endif
         if let status = upscaleRebuild.status { activeUpscale = status }
+        updateUpscalerHoldsSoftwarePath(audioSourceStreamIndex: audioSourceStreamIndex)
         wireUpscaleStatus(from: host)
         if let status = processingRebuild.status { activeVideoProcessing = status }
         wireVideoProcessingStatus(from: host)
@@ -3359,7 +3416,11 @@ extension AetherEngine {
                 Self.currentAirPlayReceiverUID().flatMap { airPlayReceiversRefusingTranscode[$0] }?
                     .refuses(codec, at: Self.monotonicSeconds()) ?? false
             } ?? false)
-        let preservedTranscodeReceiverAtLoad = preservedVideoTranscode != nil ? transcodeRouteReceiverAtLoad : nil
+        let preservedTranscodeReceiverAtLoad = Self.transcodeReceiverAnswerCarriedByRebuild(
+            answer: transcodeRouteReceiverAtLoad, sessionCodec: sessionTranscode,
+            carriedCodec: preservedVideoTranscode,
+            optionOn: loadedOptions.transcodesVideoForAirPlayReceiver,
+            hostAskedForSoftware: loadedOptions.preferredDecodePath == .software, titleChanges: titleChanges)
         let targetSoftwarePath = Self.audioSwitchTargetsSoftwarePath(
             preferenceRoutesSoftware: preferenceRoutesSoftware, switchSendsBitstream: switchSendsBitstream,
             transcodeDropped: sessionTranscode != nil && preservedVideoTranscode == nil)
@@ -3443,13 +3504,20 @@ extension AetherEngine {
                 outgoingServingMaster: nativeVideoSession?.servingMasterPlaylist ?? true,
                 outgoingMasterRefusedByDisplay: masterRefusedByDisplay)
         let carriedRefusalCode = masterRefusalCode
+        // AE#1334: an open PiP window keeps its item through every rebuild, a title switch included.
+        let keepItem = keepAudioSwitchItem
+            || (!targetSoftwarePath && !mediaServicesWereReset && pictureInPictureHoldsNativeItem)
+        if targetSoftwarePath, !mediaServicesWereReset, let host = nativeHost, keepForPictureInPicture(host) {
+            nativeHost = nil
+            currentAVPlayer = nil
+        }
         stopInternal(resetDisplayCriteria: false,
                      keepNativeHost: !targetSoftwarePath && !mediaServicesWereReset,
-                     keepCustomReader: true, keepCurrentItem: keepAudioSwitchItem,
+                     keepCustomReader: true, keepCurrentItem: keepItem,
                      keepsStashedSeek: keepsStashedSeek)
         sessionCacheStatusToken &+= 1
         diagnostics.sessionCacheStatus = .inactive
-        pendingInPlaceItemHandover = keepAudioSwitchItem
+        pendingInPlaceItemHandover = keepItem
         // The rebuilt session starts on the media playlist and never falls back itself, so it inherits
         // the refusal, or the switch after this one would serve the master again.
         masterRefusedByDisplay = keepsMediaRoute
@@ -3603,8 +3671,12 @@ extension AetherEngine {
                     codecID: codecpar.pointee.codec_id,
                     fieldOrder: codecpar.pointee.field_order,
                     spsIndicatesInterlaced: VideoRoutingPolicy.spsIndicatesInterlaced(codecParameters: codecpar))
+                // The outgoing title's answer, unless AVPlayer plays this one too.
+                sourceSoftwareOnlyForUpscale = sourceSoftwareOnlyForUpscale && !reopenedRequiresDeinterlaceWarmup
+                    && [AV_CODEC_ID_H264, AV_CODEC_ID_HEVC].contains(codecpar.pointee.codec_id)
             } else {
                 sourceVideoScan = .unknown
+                sourceSoftwareOnlyForUpscale = false
             }
         }
 

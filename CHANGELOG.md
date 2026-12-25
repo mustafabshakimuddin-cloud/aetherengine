@@ -19,6 +19,149 @@ the public-API contract.
   `$activeSDRToHDR`, and why it did not run as `$sdrToHDRRouteNote`. `setSDRToHDREnabled(_:)` switches it on and off on the
   playing picture with a short fade, without a reload. See [`sdrToHDR`](docs/api.md#sdrtohdr).
 
+## [7.86.0] - 2026-12-24
+
+### Added
+
+- **`PictureInPictureSession` keeps one Picture in Picture window open across items (AE#1334, requested by
+  @bulai0408).** It hands the window the next picture once there is one, also when the route changes between native and
+  software. `moveContent(to:)` does the same across two engines, for a host that runs one engine per item. Events
+  say when the picture was replaced and why it was not.
+
+- **`prewarm(startPosition:)` also warms the place a film resumes at.** A warm held only the start of the file, so a
+  resumed film still fetched its first picture after Play. Given the position, the engine finds it in the file's index
+  and reads up to `byteBudget` bytes there too.
+
+- **`$upscalerHoldsSoftwarePath` (Sodalite#286).** True while the upscaler alone keeps a session off the native path. An
+  Apple TV app can then offer Picture in Picture for an upscaled title: turn upscaling off, then start it.
+
+- **`LoadOptions.upscaleYieldsToAtmos` keeps Atmos on the receiver (tvOS, Sodalite#286).** The upscaler needs the
+  software path, which mixes Dolby Digital Plus with Atmos down to plain channels unless `objectAudioRendering` is on.
+  With the option on, a title whose Atmos would be lost that way plays natively and is not upscaled. Off by default.
+
+- **DTS:X can decode while other DTS goes to the receiver (tvOS, experimental, AE#1302).** With
+  `LoadOptions.audioBitstreamDecodesDTSX`, a DTS:X track no longer goes over the stereo transport, where many frames
+  only fit as their core and a Denon AVR-X1700H and a Sony STR-DH790 dropped out at every switch. Off by default.
+
+- **Dolby Vision on the software host, for HEVC 5, 7, 8.1 and 8.4 and AV1 10.0 and 10.4.** A title that plays there,
+  for example because its audio goes to the receiver as a bitstream, showed only its HDR10 or HLG base layer, and
+  Profile 5 and AV1 10.0 were refused. Now every frame carries its Dolby Vision metadata, and the picture matches the
+  native route. That includes televisions without Dolby Vision, where the base layer alone came out brighter.
+  Profile 5 needs HEVC hardware decode and a stream that declares full range. A television with Dolby Vision has not been tested yet.
+
+### Changed
+
+- **The picture area survey covers more of the film and ends sooner without bars (AE#1260, found by hp561).** With
+  `LoadOptions.declaresDetectedPictureArea`, 24 samples left gaps of almost seven minutes on a two-hour film. Now 31
+  samples sit about three and a half minutes apart. Four more near the opening and the ending of a film can widen the area,
+  so a wider passage only there is no longer cropped when a sample hits it. Once the area is the full frame the
+  survey stops, which spares most films without bars the rest of it.
+
+- **Bitstream output in stereo works without undocumented API (tvOS, experimental, AE#1302).** Bursts need the
+  output on the HDMI device's clock. The engine now checks that before a stereo bitstream starts and, when it is
+  wrong, plays a moment of silent Atmos, which brings the clock back. That start takes about two seconds longer.
+  If the clock stays wrong, the track decodes instead of going out as noise.
+
+- **TrueHD bitstream output needs the new `BitstreamMediaClock` package trait and
+  `LoadOptions.audioBitstreamMediaClock` (tvOS, experimental, AE#1302).** Eight channels only work with a Remote IO
+  property Apple does not document, and App Store Review Guideline 2.5.1 allows public APIs only. The trait is off
+  by default, and the code is then not in the binary: TrueHD decodes and DTS-HD goes in stereo. Up to 7.85.0 the
+  engine set the property on every bitstream title. `AETHER_BITSTREAM_REMOTEIO_MEDIA_CLOCK` replaces
+  `AETHER_BITSTREAM_REMOTEIO_NO_MEDIA_CLOCK`.
+
+### Fixed
+
+- **A Picture in Picture window survives a load from the native to the software path (iOS, macOS, AE#1334).** The engine
+  dropped the native item before the software session had a picture, and iOS closed the window 20 ms later. The old
+  picture now stays, muted, until the new one is there.
+
+- **A Picture in Picture window closes when playback ends with the app in the background (iOS, AE#1334).** iOS ignores
+  `stopPictureInPicture()` there, so a window from `makePictureInPictureController()` stayed up black after a load or a
+  stop. The engine now takes its content away, which closes it.
+
+- **The next episode keeps its picture in a Picture in Picture window on the software path (iOS, macOS).** A host with
+  its own controller can put the new layer into the open window. The load cleared `pictureInPictureActive` anyway, so
+  with the app in the background the engine saw no window and dropped the video. The sound went on under a spinner.
+  The flag now stays with such a host until the final `stop()`. Upscaled titles were hit because they play there.
+  A host with its own controller that closes its window on a load now has to clear the flag itself.
+
+- **An upscaled title follows an AirPlay video receiver (iOS, Sodalite#286).** The upscaler was only refused when the
+  receiver already held the route at load. Picking a TV later moved the sound and left the picture on the device. The
+  session now reloads at its position without the upscaler, as an interlaced title already did. AV1 moves
+  only with `transcodesVideoForAirPlayReceiver` on, since no Apple TV decodes it.
+
+- **A zoom keeps the line-art scaler and the SD ML pass.** With 7.85.0, Fill or Fit past painted bars switched every
+  upscaled title to Lanczos for the part on screen (Sodalite#118), animation with `upscaleScaler = .lineArt` included.
+  Now only a title that runs Lanczos anyway gets that pass. The others keep their scaler, and the screen zooms its picture.
+
+- **Resuming or seeking in an MKV without Cues no longer reads the file up to the target (AE#1320, reported by
+  @samimt55).** With no index, libavformat parsed every cluster on the way, with no time limit. The engine now finds the
+  place by the timestamps of the clusters. On a 1.6 GB file over a 100 Mbit/s link, a start at 7 minutes shows its
+  first frame after 8.2 s instead of 107 s, and the search itself takes 0.3 s. The software path ran into its 30 s
+  seek limit there and never started; it now takes 9.2 s.
+
+- **A TrueHD movie decodes after the audio server crashed under eight channels (tvOS, AE#1302).** Asked for eight
+  channels at 192 kHz, tvOS 27.3.1 lost its audio server on an Apple TV with a Denon AVR-X1800H. The engine went on
+  to decode the TrueHD track, but a second before the server was back, so the title ended with an error. The rebuild
+  now waits for the server. Reported by Tchet with a log that showed the order.
+
+- **A decoded title loaded right over a bitstream title gets the old sample rate back (tvOS, experimental).** Without
+  a `stop()` in between, the output stayed at the bitstream's rate, up to 192 kHz, and tvOS resampled the sound.
+
+- **Play/Pause on the Siri Remote resumes a paused bitstream title (tvOS, experimental).** The first press paused and
+  every press after it did nothing, only Select resumed. The bitstream output keeps running through a pause, so tvOS
+  sends the button as a pause command, the same as in AE#1284. The engine now treats it as play there too.
+
+- **Segments reused after a stop report their frame times (AE#1319, reported by @samimt55).** With
+  `LoadOptions.retainsSessionCacheAfterStop`, the next load of the same source plays the kept segments, and its
+  producer starts after them. Only the producer calls `NativeVideoFrameTimeObserver`, so the whole reused stretch
+  had no frame times. They are now kept with each segment and reported whenever the new session starts a
+  producer, on the new item's axis and under its epoch.
+
+- **A Resume into reused segments no longer shifts the clock on open-GOP video (AE#1319).** Such a segment holds a
+  few B-frames that are shown before its keyframe, and AVPlayer reports it as held from there. The placement check
+  read that as a shift, so `presentationAxisMap` and `sourceTime` ran a few frames ahead of the picture until the
+  next seek (0.125 s in the report, 0.167 s on our test clip). In MP4 and other containers besides Matroska, the
+  same Resume also missed the distance between a keyframe's decode and presentation time, open GOP or not, and
+  ran about two frames or more behind the picture.
+
+- **A seek out of the buffer no longer leaves the clock behind the picture on open-GOP MP4.** Outside Matroska the
+  playlist starts a segment at its keyframe's decode time, and AVPlayer puts the keyframe there when a seek makes it
+  rebuild its timeline. In an open GOP that keyframe is shown later than the one the session started on, so
+  `sourceTime` and `presentationAxisMap` ran 0.167 s behind on our 24 fps test clip until the next seek.
+
+- **Raw live MPEG-TS that arrives in bursts no longer stalls, on either route.** A panel that sent 10 s of media
+  every 10 s was treated as continuous. The software path joined 4 s behind the newest media and moved back there
+  after every rebuffer, so it stalled at every burst; the loopback served a 9 s HOLD-BACK and stalled now and then.
+  A source that no longer flows once its connect burst has landed now starts 16 s back on the software path and is
+  served a 16 s HOLD-BACK on the loopback, decided at the moment the join decided anyway. The real gap between
+  bursts is measured and sizes the software holdback, and each origin's rhythm is remembered across launches, so
+  the next zap on the same panel starts at the right depth. A continuous source starts where it did. Measured:
+  no stall, first picture 0.57 to 0.94 s (before: 0.79 s software, 2.05 s loopback). Reported on Discord.
+
+- **TrueHD passthrough no longer drops out in loud passages (tvOS, experimental, AE#1302, found by bobsupra).** A
+  TrueHD burst was moved to its container stamp whenever the two were more than 5 ms apart. Inside a MAT frame that
+  is normal: the bitrate moves the access units by up to 75 ms. The move left a hole in the MAT stream or overwrote
+  the end of the last frame, and soundbars lost their Atmos lock at the same spot on every play. TrueHD bursts now
+  stay back to back, and only a cut in the container (by its own length) or a drift over 100 ms moves them.
+
+- **`deactivatesAudioSessionOnStop` works when the host lets the engine go right after `stop()` (AE#1302, found by
+  bobsupra).** The queued release needed the engine alive and was dropped without a log line.
+
+- **DTS-HD over eight channels falls back to stereo DTS-HD instead of decoding (tvOS, experimental, AE#1302, log
+  from FunnyBoy).** When the session refused eight channels during a load, the packer kept writing eight, Remote IO
+  could not start on the stereo output, and the source decoded. The session now rebuilds with the right packer.
+
+- **Eight channels hold on a route that falls back to stereo (tvOS, experimental, AE#1302).** A Samsung HW-Q995GF
+  gave eight channels while asked and two as soon as the preference was cleared. The preference now stays there. Not
+  confirmed on the soundbar yet.
+
+- **A live catch-up after an outage swap no longer stops half a second on (AE#1304).** The new item could still
+  have its playlist from before the backlog, and the one catch-up went to the end of that. The engine now waits
+  until the item can move more than one target duration ahead. A swapped item that runs dry first still reports
+  its catch-up as `.outage`. Thanks to @nulltuple. For a source that delivers in bursts, the target now also counts
+  the deeper `HOLD-BACK` it is served, so an outage swap does not replay.
+
 ## [7.85.0] - 2026-12-21
 
 ### Added

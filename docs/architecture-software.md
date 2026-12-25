@@ -308,7 +308,9 @@ These all follow that holdback:
 - the live-edge tolerance,
 - a rebuffer's resume cushion (`newest source PTS - clock`, on top of the audio lead, since the pump caps that lead at `targetLeadSeconds`).
 
-A continuous source keeps the values above.
+A continuous source keeps the values above. A raw source that turns out to send in bursts gets the same holdback, sized from the longest recent gap the ring reader saw without new media (`LiveBurstCadenceMeter`, gaps under 2 s do not count). The reader runs ahead of playback whatever the transport does, so its gaps are the source's. A wait the engine puts on it (a DVR recovery or a seek window) closes no gap.
+
+Before the first gap is measured, the unit comes from one of two places. An origin seen before brings its remembered unit (`LiveSourceCadenceMemory`, kept in the caches directory). A join on an unknown origin whose source no longer flows once the connect burst has landed assumes a 10 s unit (`SoftwareLiveHoldback.assumedBurstUnitSeconds`) and starts that holdback back. The check runs at the moment the join decides anyway, so it adds no time. A measured gap always replaces either, and 12 s of steady delivery drops an assumed unit and records the origin as continuous. See [formats.md › Raw MPEG-TS that arrives in bursts](formats.md#raw-live-mpeg-ts-and-the-live-join).
 
 **Resume after a source pause.** A paused source comes back in one of two ways:
 
@@ -369,6 +371,8 @@ With `LoadOptions.upscalesLowResolutionVideo` (#846, AE#1039), `load()` asks `Up
 - If only the stage had put a URL VOD session on the software path, the session is then rebuilt on the native path (`upscaleDisableReturnsToNative`).
 
 **Under a fill zoom the stage scales only what is on screen** (Sodalite#118). `setFillPictureArea` sends the stage the zoom and the view's size in pixels (`UpscaleWindowRequest`). `UpscaleRouteDecision.windowPlan` turns that into one separable Lanczos-3 pass from the visible part of the frame (fractional start and size, held in `LanczosTaps`) to the screen pixels it covers. The kernel is the same; taps at the window's edge read the real neighbours. The stage builds that plan next to the whole-frame one and parks the latter until the zoom ends. A switch is not a rung: no degraded flag and no cost memory, but an overrun or a failed build hands the zoom back to the compositor for the session.
+
+Only a Lanczos stage does this (EWA included, which runs the separable kernel for the window). Line art and the ML pass for SD stay on the whole frame, and the compositor zooms their picture: a window would replace the scaler. `FrameUpscaler.windowsUnderZoom` says which case it is, so a zoom out does not wait for wider frames that never come.
 
 - Each windowed frame carries an `UpscaleWindowTag` (the window and the whole picture's size). The renderer reports the whole picture's size for it, so `softwareDisplaySize` and the zoom do not move, and records where the window changes.
 - `AetherPlayerView` lays the layer out to the window's part of the unzoomed plane, and the unchanged zoom carries it onto the screen pixels it was scaled for. Under a zoom the layer lies on its exact rectangle with `.resize`: the layer refits a frame of another shape when it is enqueued, not when it shows.
